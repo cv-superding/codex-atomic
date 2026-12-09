@@ -2062,9 +2062,9 @@ const UI_HTML = `<!doctype html>
 
   $("manualTokenBtn").addEventListener("click", async () => {
     const tok = await openInputModal({
-      title: "手动填写 Access Token",
-      desc: "留空确定将恢复自动读取本机 ~/.codex/auth.json",
-      placeholder: "eyJhbGciOiJSUzI1NiIs...",
+      title: "粘贴 Token 或 auth.json",
+      desc: "支持两种：① 直接贴 access_token（eyJ...）② 贴整段 auth.json 内容（从其他电脑拷来也行）。留空则恢复读取本机 ~/.codex/auth.json",
+      placeholder: 'eyJhbGciOiJSUzI1NiIs...  或  {"tokens":{"access_token":"..."}}',
       secret: true,
     })
     if (tok === null) return
@@ -2400,15 +2400,27 @@ export function createDotGateway({
         if (method === "POST" && pathname === "/api/ui/auth/manual") {
           const raw = await readReqBody(req)
           const body = raw ? JSON.parse(raw) : {}
-          const accessToken = String(body.accessToken || "").trim()
+          let accessToken = String(body.accessToken || "").trim()
+          let pastedRefresh = String(body.refreshToken || "").trim()
+          let pastedAccountId = String(body.accountId || "").trim()
+          // Accept a whole ~/.codex/auth.json blob and pull the fields out.
+          if (accessToken.startsWith("{")) {
+            try {
+              const blob = JSON.parse(accessToken)
+              const t = blob.tokens || blob
+              accessToken = String(t.access_token || t.accessToken || "").trim()
+              pastedRefresh = pastedRefresh || String(t.refresh_token || t.refreshToken || "").trim()
+              pastedAccountId = pastedAccountId || String(t.account_id || t.accountId || "").trim()
+            } catch { /* not JSON, treat as raw token */ }
+          }
           if (!accessToken) {
             store.update({ upstreamAuth: null })
             return sendJSON(res, 200, { ok: true, upstream: await upstreamSummary(reqCtl.signal) })
           }
-          const meta = extractTokenMeta(accessToken, "", String(body.accountId || "").trim())
+          const meta = extractTokenMeta(accessToken, "", pastedAccountId)
           const cred = {
             accessToken,
-            refreshToken: String(body.refreshToken || "").trim(),
+            refreshToken: pastedRefresh,
             accountId: meta.accountId,
             email: meta.email,
             plan: meta.plan,

@@ -2012,9 +2012,9 @@
 
   $("manualTokenBtn").addEventListener("click", async () => {
     const tok = await openInputModal({
-      title: "手动填写 Access Token",
-      desc: "留空确定将恢复自动读取本机 ~/.codex/auth.json",
-      placeholder: "eyJhbGciOiJSUzI1NiIs...",
+      title: "粘贴 Token 或 auth.json",
+      desc: "支持两种：① 直接贴 access_token（eyJ...）② 贴整段 auth.json 内容（从其他电脑拷来也行）。留空则恢复读取本机 ~/.codex/auth.json",
+      placeholder: 'eyJhbGciOiJSUzI1NiIs...  或  {"tokens":{"access_token":"..."}}',
       secret: true,
     })
     if (tok === null) return

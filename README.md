@@ -27,17 +27,28 @@
 
 双击即弹出独立应用窗口。
 
-首次使用需要用 **Codex CLI 登录一次**（生成凭据）：
+首次使用需要提供 Codex 凭据，**两种方式任选**：
+
+**方式 A：粘贴 Token（不用装 Codex CLI，推荐给"借号"场景）**
+
+打开应用 → 点顶部「**手动 Token**」→ 粘贴以下任一内容：
+- 直接贴 `access_token`（`eyJ...` 开头）
+- **或者贴整段 `auth.json` 内容**（从自己/别人的 Codex 电脑上 `~/.codex/auth.json` 拷过来）
+
+点确定，验证通过即可用。
+
+**方式 B：`codex login`（推荐长期使用）**
 
 ```bash
-# Windows（本仓库默认）
+# Windows
 %USERPROFILE%\.local\bin\codex.exe login
-
-# 或者任意平台
+# 任意平台
 codex login
 ```
 
-浏览器会弹出 ChatGPT 授权页，点同意。登录成功后 `~/.codex/auth.json` 会生成 `tokens.access_token`，本应用启动时自动读取。
+浏览器弹出 ChatGPT 授权页，点同意。之后 `~/.codex/auth.json` 会自动生成并**自动续期**，应用启动时自动读取。
+
+> 两种方式的区别：`codex login` 带 refresh token，能自动续期；只贴 `access_token` 大约 8-10 天后过期，需要重新贴。
 
 ### 方式二：从源码构建
 

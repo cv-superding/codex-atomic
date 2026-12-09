@@ -38,7 +38,7 @@ codex-atomic.exe --help
 
 1. `~/.codex/auth.json`（跑一次 `codex login` 就有，能自动续期，最省心）
 2. `~/.config/magpie/logins.json`（装了 magpie 并且登录过 Codex 的话已经在了）
-3. 控制台里手动粘贴 access token（`eyJ...`）或整段 `auth.json`
+3. 控制台里手动粘贴 access token（`eyJ...`）或整段 `auth.json`；旧 state 里存的手动 token 失效时会自动回退到前两种，`/health` 的 `source` 会显示实际用的是哪一路
 
 拿到凭据后，控制台会显示 OpenAI base URL、Anthropic base URL 和 caller key，把这两样填进客户端即可：
 

@@ -180,38 +180,55 @@ impl AppState {
     }
 
     pub async fn upstream_cred(&self) -> Option<auth::Cred> {
+        self.upstream_cred_with_source().await.map(|(cred, _)| cred)
+    }
+
+    /// Resolve the upstream credential and say where it came from. A stale
+    /// manual token stored in the state file must not black-hole the whole
+    /// gateway: fall back to local discovery (`~/.codex/auth.json`, then
+    /// magpie's logins.json) and report that source instead.
+    pub async fn upstream_cred_with_source(&self) -> Option<(auth::Cred, String)> {
         let stored = {
             let raw = self.state_raw();
             raw.get("upstreamAuth").cloned().filter(|v| !v.is_null())
         };
-        let allow_local = stored.is_none();
-        auth::resolve_upstream_credential(&self.client, stored.as_ref(), allow_local)
-            .await
-            .ok()
-            .flatten()
+        if let Some(stored) = stored.as_ref() {
+            if let Ok(Some(cred)) = auth::resolve_upstream_credential(&self.client, Some(stored), false).await {
+                let src = if cred.source.is_empty() {
+                    "manual".to_string()
+                } else {
+                    cred.source.clone()
+                };
+                return Some((cred, src));
+            }
+        }
+        match auth::resolve_upstream_credential(&self.client, None, true).await {
+            Ok(Some(cred)) => {
+                let src = if cred.source.is_empty() {
+                    "codex-cli".to_string()
+                } else {
+                    cred.source.clone()
+                };
+                Some((cred, src))
+            }
+            _ => None,
+        }
     }
 
     pub async fn upstream_summary(&self) -> Value {
         let auth_path = config::codex_auth_path();
         let exists = auth_path.exists();
-        match self.upstream_cred().await {
+        match self.upstream_cred_with_source().await {
             None => json!({
                 "connected": false,
                 "source": "none",
                 "codexAuthPath": auth_path.display().to_string(),
                 "codexAuthExists": exists,
             }),
-            Some(cred) => {
-                let manual = {
-                    let raw = self.state_raw();
-                    raw.get("upstreamAuth")
-                        .and_then(|v| v.get("source"))
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string())
-                };
+            Some((cred, source)) => {
                 json!({
                     "connected": true,
-                    "source": manual.unwrap_or_else(|| "codex-cli".into()),
+                    "source": source,
                     "email": cred.email,
                     "accountId": cred.account_id,
                     "plan": cred.plan,

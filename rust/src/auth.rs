@@ -361,36 +361,58 @@ pub async fn resolve_upstream_credential(
     let now = util::now_ms() as i64;
 
     if let Some(stored) = stored {
-        let access = {
-            let a = stored.get("access").and_then(|v| v.as_str()).unwrap_or("");
-            if a.trim().is_empty() {
-                stored.get("key").and_then(|v| v.as_str()).unwrap_or("").trim().to_string()
-            } else {
-                a.trim().to_string()
+        // v1's state file spells the fields accessToken / refreshToken at the
+        // top level; older/other writers nest them under `metadata`.
+        let pick = |keys: &[&str]| -> String {
+            for k in keys {
+                if let Some(v) = stored.get(*k).and_then(|v| v.as_str()) {
+                    if !v.trim().is_empty() {
+                        return v.trim().to_string();
+                    }
+                }
             }
+            String::new()
+        };
+        let access = {
+            let a = pick(&["access", "accessToken", "key"]);
+            a
         };
         if !access.is_empty() {
             let md = stored.get("metadata").cloned().unwrap_or(Value::Null);
             let mut access_token = access;
             let mut refresh_token = {
-                let a = stored.get("refresh").and_then(|v| v.as_str()).unwrap_or("");
-                if a.trim().is_empty() {
+                let a = pick(&["refresh", "refreshToken"]);
+                if a.is_empty() {
                     util::get_string(&md, "refreshToken").trim().to_string()
                 } else {
-                    a.trim().to_string()
+                    a
                 }
             };
-            let mut id_token = util::get_string(&md, "idToken").trim().to_string();
+            let mut id_token = {
+                let a = pick(&["idToken"]);
+                if a.is_empty() {
+                    util::get_string(&md, "idToken").trim().to_string()
+                } else {
+                    a
+                }
+            };
             let mut account_id = {
-                let a = stored.get("accountId").and_then(|v| v.as_str()).unwrap_or("");
-                if a.trim().is_empty() {
+                let a = pick(&["accountId"]);
+                if a.is_empty() {
                     util::get_string(&md, "accountId").trim().to_string()
                 } else {
-                    a.trim().to_string()
+                    a
                 }
             };
             let mut expires = stored.get("expires").and_then(|v| v.as_i64()).unwrap_or(0);
-            let source = util::get_string(&md, "source");
+            let source = {
+                let a = util::get_string(stored, "source").trim().to_string();
+                if a.is_empty() {
+                    util::get_string(&md, "source")
+                } else {
+                    a
+                }
+            };
 
             if source == "codex-cli" || source == "magpie-codex" {
                 let path = util::non_empty(md.get("authPath").and_then(|v| v.as_str()))
@@ -448,12 +470,22 @@ pub async fn resolve_upstream_credential(
                 id_token,
                 account_id,
                 email: if meta.email.is_empty() {
-                    util::get_string(&md, "email")
+                    let a = util::get_string(stored, "email").trim().to_string();
+                    if a.is_empty() {
+                        util::get_string(&md, "email")
+                    } else {
+                        a
+                    }
                 } else {
                     meta.email
                 },
                 plan: if meta.plan.is_empty() {
-                    util::get_string(&md, "plan")
+                    let a = util::get_string(stored, "plan").trim().to_string();
+                    if a.is_empty() {
+                        util::get_string(&md, "plan")
+                    } else {
+                        a
+                    }
                 } else {
                     meta.plan
                 },

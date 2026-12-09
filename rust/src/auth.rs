@@ -506,3 +506,169 @@ pub async fn resolve_upstream_credential(
     }
     Ok(None)
 }
+
+
+fn str_at(v: &Value, keys: &[&str]) -> String {
+    for k in keys {
+        if let Some(s) = v.get(*k).and_then(|x| x.as_str()) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return t.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn cred_from_access(access: &str, refresh: &str, account_id: &str) -> Cred {
+    let meta = extract_token_meta(access, "", account_id);
+    Cred {
+        access_token: access.trim().to_string(),
+        refresh_token: refresh.trim().to_string(),
+        id_token: String::new(),
+        account_id: meta.account_id,
+        email: meta.email,
+        plan: meta.plan,
+        expires: meta.expires,
+        source: "manual".into(),
+        refreshed: false,
+    }
+}
+
+/// Pull a credential out of any common JSON shape: a whole `auth.json`
+/// (`tokens.access_token`), a flat record (`accessToken` / `access_token`),
+/// a magpie logins entry, or our own state file.
+pub fn cred_from_value(v: &Value) -> Option<Cred> {
+    let containers: Vec<&Value> = [
+        Some(v),
+        v.get("tokens"),
+        v.get("credentials"),
+        v.get("auth"),
+        v.get("metadata"),
+        v.get("data"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|c| c.is_object())
+    .collect();
+    if containers.is_empty() {
+        return None;
+    }
+
+    let mut access = String::new();
+    let mut refresh = String::new();
+    let mut id_token = String::new();
+    let mut account_id = String::new();
+    let mut email = String::new();
+    let mut plan = String::new();
+    let mut source = String::new();
+    let mut api_key = String::new();
+
+    for c in &containers {
+        if access.is_empty() {
+            access = str_at(c, &["access_token", "accessToken", "access", "key"]);
+        }
+        if refresh.is_empty() {
+            refresh = str_at(c, &["refresh_token", "refreshToken", "refresh"]);
+        }
+        if id_token.is_empty() {
+            id_token = str_at(c, &["id_token", "idToken"]);
+        }
+        if account_id.is_empty() {
+            account_id = str_at(c, &["account_id", "accountId", "chatgpt_account_id", "chatgptAccountId"]);
+        }
+        if email.is_empty() {
+            email = str_at(c, &["email", "user_email"]);
+        }
+        if plan.is_empty() {
+            plan = str_at(c, &["plan", "plan_type", "planType"]);
+        }
+        if source.is_empty() {
+            source = str_at(c, &["source", "provider"]);
+        }
+        if api_key.is_empty() {
+            api_key = str_at(c, &["OPENAI_API_KEY", "apiKey", "api_key"]);
+        }
+    }
+
+    if access.is_empty() && !api_key.is_empty() && api_key != "null" {
+        access = api_key;
+    }
+    if access.is_empty() {
+        return None;
+    }
+
+    let mut cred = cred_from_access(&access, &refresh, &account_id);
+    cred.id_token = id_token;
+    if !email.is_empty() {
+        cred.email = email;
+    }
+    if !plan.is_empty() {
+        cred.plan = plan;
+    }
+    if let Some(exp) = v.get("expires").and_then(|x| x.as_i64()) {
+        if exp > 0 {
+            cred.expires = exp;
+        }
+    }
+    if !source.is_empty() {
+        cred.source = source;
+    }
+    Some(cred)
+}
+
+/// Accept whatever the user pastes: a bare JWT, a `Bearer ...` line, or a JSON
+/// document with surrounding prose (people copy a whole auth.json by hand).
+pub fn parse_credential_text(text: &str) -> Result<Cred, String> {
+    let raw = text.trim().trim_start_matches('\u{feff}').trim();
+    if raw.is_empty() {
+        return Err("没收到任何内容".into());
+    }
+    let cleaned = raw.trim_matches(|c| c == '"' || c == '\'' || c == '\r' || c == '\n').trim();
+
+    if let (Some(start), Some(end)) = (cleaned.find('{'), cleaned.rfind('}')) {
+        if end > start {
+            let slice = &cleaned[start..=end];
+            if let Ok(v) = serde_json::from_str::<Value>(slice) {
+                if let Some(cred) = cred_from_value(&v) {
+                    return Ok(cred);
+                }
+                return Err("JSON 里没找到 access_token / accessToken 字段".into());
+            }
+            return Err("看着像 JSON，但解析失败（可能少复制了大括号或引号）".into());
+        }
+    }
+
+    let body = cleaned.strip_prefix("Bearer ").or_else(|| cleaned.strip_prefix("bearer ")).unwrap_or(cleaned).trim();
+    if let Some(tok) = body
+        .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+        .find(|s| s.starts_with("eyJ") && s.len() > 40)
+    {
+        return Ok(cred_from_access(tok, "", ""));
+    }
+    if !body.contains(char::is_whitespace) && body.len() > 20 {
+        return Ok(cred_from_access(body, "", ""));
+    }
+    Err("认不出这段内容：请贴 eyJ 开头的 token，或完整的 auth.json 文本".into())
+}
+
+/// Flatten `tokens.*`-style nesting so the older field readers keep working.
+pub fn normalize_stored(v: &Value) -> Value {
+    match cred_from_value(v) {
+        None => v.clone(),
+        Some(cred) => {
+            let source = if cred.source.is_empty() { "manual".to_string() } else { cred.source.clone() };
+            json!({
+                "accessToken": cred.access_token,
+                "refreshToken": cred.refresh_token,
+                "idToken": cred.id_token,
+                "accountId": cred.account_id,
+                "email": cred.email,
+                "plan": cred.plan,
+                "expires": cred.expires,
+                "source": source,
+                "metadata": v.get("metadata").cloned().unwrap_or(Value::Null),
+            })
+        }
+    }
+}

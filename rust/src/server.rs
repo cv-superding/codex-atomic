@@ -168,6 +168,23 @@ async fn read_json_body(req: Request<Body>) -> Result<Value, Response> {
     })
 }
 
+/// Local credentials carry their origin as a file path; the console only needs
+/// to know "manual" vs "local login".
+fn source_label(raw: &str, fallback: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        return fallback.to_string();
+    }
+    let lower = t.to_lowercase();
+    if lower == "manual" || lower == "openai" || lower == "paste" {
+        "manual".into()
+    } else if lower == "codex-cli" || lower == "magpie-codex" || t.contains('\\') || t.contains('/') {
+        "codex-cli".into()
+    } else {
+        t.to_string()
+    }
+}
+
 impl AppState {
     pub fn state_snapshot(&self) -> Value {
         let store = self.store.lock().unwrap();
@@ -193,22 +210,15 @@ impl AppState {
             raw.get("upstreamAuth").cloned().filter(|v| !v.is_null())
         };
         if let Some(stored) = stored.as_ref() {
-            if let Ok(Some(cred)) = auth::resolve_upstream_credential(&self.client, Some(stored), false).await {
-                let src = if cred.source.is_empty() {
-                    "manual".to_string()
-                } else {
-                    cred.source.clone()
-                };
+            let stored = auth::normalize_stored(stored);
+            if let Ok(Some(cred)) = auth::resolve_upstream_credential(&self.client, Some(&stored), false).await {
+                let src = source_label(&cred.source, "manual");
                 return Some((cred, src));
             }
         }
         match auth::resolve_upstream_credential(&self.client, None, true).await {
             Ok(Some(cred)) => {
-                let src = if cred.source.is_empty() {
-                    "codex-cli".to_string()
-                } else {
-                    cred.source.clone()
-                };
+                let src = source_label(&cred.source, "codex-cli");
                 Some((cred, src))
             }
             _ => None,
@@ -645,45 +655,20 @@ async fn handle_ui(
             Ok(v) => v,
             Err(resp) => return resp,
         };
-        let mut access_token = util::get_string(&body, "accessToken").trim().to_string();
-        let mut refresh = util::get_string(&body, "refreshToken").trim().to_string();
-        let mut account_id = util::get_string(&body, "accountId").trim().to_string();
-        if access_token.starts_with('{') {
-            if let Ok(blob) = serde_json::from_str::<Value>(&access_token) {
-                let t = blob.get("tokens").filter(|v| v.is_object()).unwrap_or(&blob);
-                access_token = {
-                    let a = util::get_string(t, "access_token");
-                    if a.trim().is_empty() {
-                        util::get_string(t, "accessToken")
-                    } else {
-                        a
-                    }
-                }
-                .trim()
-                .to_string();
-                if refresh.is_empty() {
-                    let r = util::get_string(t, "refresh_token");
-                    refresh = if r.trim().is_empty() {
-                        util::get_string(t, "refreshToken")
-                    } else {
-                        r
-                    }
-                    .trim()
-                    .to_string();
-                }
-                if account_id.is_empty() {
-                    let a = util::get_string(t, "account_id");
-                    account_id = if a.trim().is_empty() {
-                        util::get_string(t, "accountId")
-                    } else {
-                        a
-                    }
-                    .trim()
-                    .to_string();
-                }
-            }
-        }
-        if access_token.is_empty() {
+        // Accept a bare string body too (curl users), and any of the usual
+        // field spellings the console or a script might send.
+        let raw_text = if let Some(s) = body.as_str() {
+            s.to_string()
+        } else {
+            ["accessToken", "access_token", "token", "text", "raw", "value", "auth"]
+                .iter()
+                .map(|k| util::get_string(&body, k))
+                .find(|s| !s.trim().is_empty())
+                .unwrap_or_default()
+        };
+        let raw_text = raw_text.trim().to_string();
+
+        if raw_text.is_empty() {
             {
                 let mut store = state.store.lock().unwrap();
                 store.update(&json!({ "upstreamAuth": Value::Null }));
@@ -695,41 +680,67 @@ async fn handle_ui(
                 origin,
             );
         }
-        let meta = auth::extract_token_meta(&access_token, "", &account_id);
+
+        let parsed = match auth::parse_credential_text(&raw_text) {
+            Ok(c) => c,
+            Err(msg) => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": format!("凭据解析失败：{msg}") }),
+                    origin,
+                )
+            }
+        };
+        let meta = auth::extract_token_meta(&parsed.access_token, "", &parsed.account_id);
         let cred = json!({
-            "accessToken": access_token,
-            "refreshToken": refresh,
-            "accountId": meta.account_id,
-            "email": meta.email,
-            "plan": meta.plan,
-            "expires": meta.expires,
+            "accessToken": parsed.access_token,
+            "refreshToken": parsed.refresh_token,
+            "idToken": parsed.id_token,
+            "accountId": if meta.account_id.is_empty() { parsed.account_id } else { meta.account_id },
+            "email": if meta.email.is_empty() { parsed.email } else { meta.email },
+            "plan": if meta.plan.is_empty() { parsed.plan } else { meta.plan },
+            "expires": if parsed.expires > 0 { parsed.expires } else { meta.expires },
             "source": "manual",
         });
         let probe = auth::Cred {
             access_token: util::get_string(&cred, "accessToken"),
             refresh_token: util::get_string(&cred, "refreshToken"),
+            id_token: util::get_string(&cred, "idToken"),
             account_id: util::get_string(&cred, "accountId"),
             email: util::get_string(&cred, "email"),
             plan: util::get_string(&cred, "plan"),
             expires: cred.get("expires").and_then(|v| v.as_i64()).unwrap_or(0),
             ..Default::default()
         };
+        let mut warning: Option<String> = None;
         if let Err(e) = rpc::list_live_models(&state.client, &probe).await {
-            return json_response(
-                StatusCode::BAD_REQUEST,
-                json!({ "error": e.message }),
-                origin,
-            );
+            let msg = e.message.clone();
+            let lower = msg.to_lowercase();
+            let auth_like = lower.contains("401")
+                || lower.contains("403")
+                || lower.contains("unauthorized")
+                || lower.contains("invalid")
+                || lower.contains("expired")
+                || lower.contains("token");
+            if auth_like {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": format!("这个 Token 拿不到模型目录（已过期或被撤销）：{msg}") }),
+                    origin,
+                );
+            }
+            // A flaky network should not throw away a token that parses fine.
+            warning = Some(format!("已保存，但这次没能连上游验证：{msg}"));
         }
         {
             let mut store = state.store.lock().unwrap();
             store.update(&json!({ "upstreamAuth": cred }));
         }
-        return json_response(
-            StatusCode::OK,
-            json!({ "ok": true, "upstream": state.upstream_summary().await }),
-            origin,
-        );
+        let mut payload = json!({ "ok": true, "upstream": state.upstream_summary().await });
+        if let Some(w) = warning {
+            payload["warning"] = json!(w);
+        }
+        return json_response(StatusCode::OK, payload, origin);
     }
 
     if method == "POST" && path == "/api/ui/codex/setup" {

@@ -40,6 +40,8 @@ codex-atomic.exe --help
 2. `~/.config/magpie/logins.json`（装了 magpie 并且登录过 Codex 的话已经在了）
 3. 控制台里手动粘贴 access token（`eyJ...`）或整段 `auth.json`；旧 state 里存的手动 token 失效时会自动回退到前两种，`/health` 的 `source` 会显示实际用的是哪一路
 
+手动凭据入口是多行输入框，整段 `auth.json`（哪怕夹着说明文字、CRLF 换行、`tokens{}` 嵌套）都能直接贴，也可以点下面的文件选择器挑一个本机的 `auth.json`。解析不出来会明确报错，而不是假装成功——之前单行输入框会把多行 JSON 截成一行，正是"粘贴没反应"的根源。
+
 拿到凭据后，控制台会显示 OpenAI base URL、Anthropic base URL 和 caller key，把这两样填进客户端即可：
 
 ```bash

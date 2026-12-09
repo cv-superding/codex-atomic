@@ -1048,6 +1048,45 @@
     gap: 8px;
     margin-top: 2px;
   }
+  #modalTextarea {
+    width: 100%;
+    min-height: 140px;
+    max-height: 44vh;
+    border: 1px solid var(--input-border);
+    background: var(--input-bg);
+    color: var(--text);
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-size: 12px;
+    line-height: 1.5;
+    resize: vertical;
+    outline: none;
+    white-space: pre-wrap;
+    word-break: break-all;
+    transition: border-color .15s var(--ease), box-shadow .15s var(--ease);
+  }
+  #modalTextarea:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--focus-ring);
+  }
+  .modal-file {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--text-secondary);
+    border: 1px dashed var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    cursor: pointer;
+    transition: border-color .15s var(--ease), color .15s var(--ease);
+  }
+  .modal-file:hover {
+    border-color: var(--accent);
+    color: var(--text);
+  }
+  .modal-file input { display: none; }
+  .modal-card.wide { max-width: 520px; }
 
   @media (max-width: 600px) {
     .page { padding: 18px 14px 86px; gap: 18px; }
@@ -1295,6 +1334,11 @@
       <div id="modalTitle" class="modal-title"></div>
       <div id="modalDesc" class="modal-desc"></div>
       <input id="modalInput" class="mono" type="text" autocomplete="off" spellcheck="false">
+      <textarea id="modalTextarea" class="mono" rows="7" spellcheck="false" hidden></textarea>
+      <label id="modalFileRow" class="modal-file" hidden>
+        <input type="file" id="modalFileInput" accept=".json,application/json,text/plain">
+        <span id="modalFileName">…或直接选一个本机的 auth.json 文件</span>
+      </label>
       <div class="modal-actions">
         <button type="button" class="btn subtle" id="modalCancelBtn">取消</button>
         <button type="button" class="btn primary" id="modalOkBtn">确定</button>
@@ -1404,35 +1448,73 @@
     } catch {}
   }
 
-  function openInputModal({ title, desc = "", value = "", placeholder = "", secret = false }) {
+  function openInputModal({ title, desc = "", value = "", placeholder = "", secret = false, multiline = false, filePicker = false, wide = false }) {
     return new Promise((resolve) => {
       const backdrop = $("modalBackdrop")
       const input = $("modalInput")
+      const area = $("modalTextarea")
+      const fileRow = $("modalFileRow")
+      const fileInput = $("modalFileInput")
+      const card = backdrop.querySelector(".modal-card")
+      card.classList.toggle("wide", !!wide || !!multiline)
       $("modalTitle").textContent = title
       $("modalDesc").textContent = desc
       $("modalDesc").style.display = desc ? "block" : "none"
+
+      input.hidden = multiline
+      area.hidden = !multiline
       input.type = secret ? "password" : "text"
-      input.value = value
+      input.value = multiline ? "" : value
       input.placeholder = placeholder
+      area.value = multiline ? value : ""
+      area.placeholder = placeholder
+      fileRow.hidden = !filePicker
+      $("modalFileName").textContent = "…或直接选一个本机的 auth.json 文件"
+      fileInput.value = ""
+
+      const field = multiline ? area : input
       backdrop.classList.add("open")
       backdrop.setAttribute("aria-hidden", "false")
-      setTimeout(() => { input.focus(); input.select() }, 20)
+      setTimeout(() => { field.focus(); field.select && field.select() }, 20)
 
+      const readValue = () => (multiline ? area.value : input.value)
       const finish = (val) => {
         backdrop.classList.remove("open")
         backdrop.setAttribute("aria-hidden", "true")
+        card.classList.remove("wide")
         $("modalOkBtn").onclick = null
         $("modalCancelBtn").onclick = null
         backdrop.onclick = null
         input.onkeydown = null
+        area.onkeydown = null
+        fileInput.onchange = null
         resolve(val)
       }
-      $("modalOkBtn").onclick = () => finish(input.value)
+      $("modalOkBtn").onclick = () => finish(readValue())
       $("modalCancelBtn").onclick = () => finish(null)
       backdrop.onclick = (e) => { if (e.target === backdrop) finish(null) }
       input.onkeydown = (e) => {
-        if (e.key === "Enter") finish(input.value)
+        if (e.key === "Enter") finish(readValue())
         else if (e.key === "Escape") finish(null)
+      }
+      // In the textarea Enter must insert a newline (that is the whole point of
+      // multi-line paste); Ctrl/Cmd+Enter submits instead.
+      area.onkeydown = (e) => {
+        if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) finish(readValue())
+        else if (e.key === "Escape") finish(null)
+      }
+      fileInput.onchange = async () => {
+        const f = fileInput.files && fileInput.files[0]
+        if (!f) return
+        $("modalFileName").textContent = `${f.name}（${Math.max(1, Math.round(f.size / 1024))} KB）`
+        try {
+          const text = await f.text()
+          area.value = text
+          input.value = text
+          finish(text)
+        } catch (err) {
+          toast(`读取文件失败：${err.message}`)
+        }
       }
     })
   }
@@ -2013,23 +2095,31 @@
   })
 
   $("manualTokenBtn").addEventListener("click", async () => {
-    const tok = await openInputModal({
-      title: "粘贴 Token 或 auth.json",
-      desc: "支持两种：① 直接贴 access_token（eyJ...）② 贴整段 auth.json 内容（从其他电脑拷来也行）。留空则恢复读取本机 ~/.codex/auth.json",
-      placeholder: 'eyJhbGciOiJSUzI1NiIs...  或  {"tokens":{"access_token":"..."}}',
-      secret: true,
-    })
-    if (tok === null) return
-    try {
-      const r = await api("/api/ui/auth/manual", {
-        method: "POST",
-        body: JSON.stringify({ accessToken: tok.trim() }),
+    let prefill = ""
+    for (;;) {
+      const tok = await openInputModal({
+        title: "粘贴 Token 或 auth.json",
+        desc: "① 贴 access_token（eyJ...）② 贴整段 auth.json（从别的电脑拷来也行）。留空 = 恢复读取本机 ~/.codex/auth.json",
+        placeholder: 'eyJhbGciOiJSUzI1NiIs...\n\n或者整段：\n{"auth_mode":"chatgpt","tokens":{"access_token":"eyJ...","refresh_token":"...","account_id":"..."}}',
+        value: prefill,
+        multiline: true,
+        filePicker: true,
       })
-      upstreamInfo = r.upstream
-      renderUpstream()
-      toast(tok.trim() ? "Token 验证通过" : "已恢复自动读取本机登录")
-    } catch (err) {
-      toast(`验证失败：${err.message}`)
+      if (tok === null) return
+      try {
+        const r = await api("/api/ui/auth/manual", {
+          method: "POST",
+          body: JSON.stringify({ accessToken: tok.trim() }),
+        })
+        upstreamInfo = r.upstream
+        renderUpstream()
+        const who = r.upstream && r.upstream.email ? ` · ${r.upstream.email}` : ""
+        toast(tok.trim() ? `Token 验证通过${who}` : "已恢复自动读取本机登录")
+        return
+      } catch (err) {
+        toast(`验证失败：${err.message}`)
+        prefill = tok
+      }
     }
   })
 

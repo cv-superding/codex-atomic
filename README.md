@@ -89,7 +89,7 @@ codex exec -p atomic "帮我写个快速排序"
 
 ### 代理
 
-国内直连 `codex-cloud-backend.chatgpt.com` 不通，需要本地代理。程序启动时会自动检测失效代理并切到 `http://127.0.0.1:7897`。如果你用的是别的端口，改 `server.mjs` 顶部的 `PROXY_FALLBACK` 常量，重新构建即可。
+国内直连 `codex-cloud-backend.chatgpt.com` 不通，需要本地代理。程序启动时会自动检测失效代理并切到 `http://127.0.0.1:7897`。如果你用的是别的端口，设置环境变量 `CODEX_ATOMIC_PROXY=http://你的代理:端口` 即可覆盖，无需重新构建。
 
 ---
 

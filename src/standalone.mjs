@@ -2100,12 +2100,13 @@ const UI_HTML = `<!doctype html>
     try {
       const app = appState || {}
       const models = (app.models || []).filter((m) => m.selected).map((m) => m.id)
+      const cfgPath = r => r.configPath || r.profilePath
       const r = await api("/api/ui/codex/setup", {
         method: "POST",
         body: JSON.stringify({ enabled: true, model: models[0] || "gpt-6-luna" }),
       })
-      toast(\`已写入 \${r.configPath}\`)
-      alert(\`已一键配置到 Codex CLI\\n\\n配置文件: \${r.configPath}\\n备份: \${r.backupCreated ? "已创建 .bak-codex-atomic" : "无原始文件"}\\n模型: \${r.model}\\n\\n用法:\\n  \${r.hint}\`)
+      toast(\`已写入 \${cfgPath(r)}\`)
+      alert(\`已一键配置到 Codex CLI\\n\\n配置文件: \${cfgPath(r)}\\n备份: \${r.backupCreated ? "已创建 .bak-codex-atomic" : "无原始文件"}\\n模型: \${r.model}\\n\\n用法:\\n  \${r.hint}\`)
     } catch (err) {
       toast(\`配置失败: \${err.message}\`)
     }
@@ -2457,11 +2458,13 @@ export function createDotGateway({
             ``,
           ].join("\n")
           fs.writeFileSync(profilePath, block, "utf8")
+          store.update({ port, baseUrl })
 
           return sendJSON(res, 200, {
             ok: true,
             enabled,
             profilePath,
+            configPath: profilePath,
             backupCreated: fs.existsSync(backupPath),
             providerId: "codex-atomic",
             profileName,

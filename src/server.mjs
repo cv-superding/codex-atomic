@@ -358,11 +358,13 @@ export function createDotGateway({
             ``,
           ].join("\n")
           fs.writeFileSync(profilePath, block, "utf8")
+          store.update({ port, baseUrl })
 
           return sendJSON(res, 200, {
             ok: true,
             enabled,
             profilePath,
+            configPath: profilePath,
             backupCreated: fs.existsSync(backupPath),
             providerId: "codex-atomic",
             profileName,

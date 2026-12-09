@@ -24,8 +24,10 @@ jobs:
           workspaces: rust -> target
       - name: cargo check
         run: cargo check --locked --all-targets
-      - name: cargo build (release)
-        run: cargo build --release --locked
+      - name: cargo check (gui feature)
+        run: cargo check --locked --features gui
+      - name: cargo build (release, gui)
+        run: cargo build --release --locked --features gui
       - name: Report binary size
         shell: pwsh
         run: |

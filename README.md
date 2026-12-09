@@ -21,11 +21,18 @@
 
 ## 快速上手
 
+**双击 `codex-atomic.exe` 就会弹出应用窗口**（无地址栏的独立窗口，和 Codex Atomic 1.x 一样），背后同时起本地网关。
+
 ```powershell
-codex-atomic.exe --open          # 起服务并弹出应用窗口（默认 127.0.0.1:14336）
-codex-atomic.exe --port 14337    # 换端口，占用时会自动顺延
+codex-atomic.exe                 # 双击等价：起服务 + 弹出控制台窗口
+codex-atomic.exe --no-open       # 只跑服务，不开窗（当后台服务用）
+codex-atomic.exe --port 14337    # 换端口，被占用时自动顺延
 codex-atomic.exe --help
 ```
+
+窗口里是一个完整的控制台：账号/凭据状态、模型勾选与测试、caller key 管理、限流读数、"接入 Codex CLI" 一键按钮。窗口地址带一次性 `?token=`，所以不需要手抄 token。
+
+为什么之前看着像"没有界面"：0.1 版的 `--open` 只打开了不带 token 的裸地址，控制台直接 403；现在默认就开窗、且 URL 自带 token。无控制台窗口是因为发布版用 `--features gui` 编译（`windows_subsystem = "windows"`），和旧版 Go 启动器一个路子。
 
 首次使用需要 Codex 凭据，三种来源按顺序自动尝试：
 

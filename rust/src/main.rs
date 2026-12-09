@@ -29,11 +29,14 @@ struct Args {
 }
 
 fn parse_args() -> Args {
+    let headless = std::env::var("CODEX_ATOMIC_NO_OPEN").map(|v| v != "0").unwrap_or(false);
     let mut args = Args {
         port: None,
         host: None,
         state: None,
-        open: cfg!(feature = "gui"),
+        // Double-clicking the exe should behave like a desktop app: start the
+        // gateway and pop the console window, token included.
+        open: !headless,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -78,12 +81,13 @@ OPTIONS:
     -p, --port <PORT>    Listen port (default 14336, env CODEX_ATOMIC_PORT)
         --host <HOST>    Listen host (default 127.0.0.1)
         --state <PATH>   State file (default ~/.config/magpie/codex-atomic-state.json)
-        --open           Open the console in an app window after boot
-        --no-open        Do not open a window (default in console builds)
+        --open           Open the console in an app window after boot (default)
+        --no-open        Headless: serve only, never open a window
     -V, --version        Print version
     -h, --help           Print this help
 
 ENV:
+    CODEX_ATOMIC_NO_OPEN  Set to 1 to behave like --no-open
     CODEX_ATOMIC_PROXY   Force an outbound proxy, e.g. http://127.0.0.1:7897
     CODEX_HOME           Codex home (default ~/.codex)
     MAGPIE_CONFIG_DIR    magpie config dir (default ~/.config/magpie)
@@ -213,8 +217,9 @@ async fn main() {
     }
 
     let url = format!("http://{host}:{port}/");
+    let console_url = format!("{url}?token={ui_token}");
     println!("[codex-atomic] v{} — Rust edition", env!("CARGO_PKG_VERSION"));
-    println!("[codex-atomic] Console      {url}?token={ui_token}");
+    println!("[codex-atomic] Console      {console_url}");
     println!("[codex-atomic] OpenAI base  http://{host}:{port}/v1");
     println!("[codex-atomic] Anthropic    http://{host}:{port}");
     println!("[codex-atomic] Caller key   {}", {
@@ -223,10 +228,12 @@ async fn main() {
     });
 
     if args.open {
-        let url = url.clone();
+        // The window must carry the one-time UI token, otherwise the console
+        // answers 403 and the user sees a blank page.
+        let target = console_url.clone();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-            open_window(&url);
+            open_window(&target);
         });
     }
 

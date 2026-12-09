@@ -1,6 +1,6 @@
 {
   "name": "codex-atomic",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "private": true,
   "description": "Codex Atomic — a 2 MB Rust gateway that turns Codex Cloud threads into OpenAI / Anthropic compatible APIs, and a magpie provider plugin.",
   "type": "module",
@@ -29,7 +29,8 @@
     "homepage": "https://github.com/cv-superding/codex-atomic",
     "categories": [
       "provider"
-    ]
+    ],
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMDAgMTAwIj4NCjxyZWN0IHg9IjQiIHk9IjQiIHdpZHRoPSI5MiIgaGVpZ2h0PSI5MiIgcng9IjIyIiBmaWxsPSIjMTQxQzJFIi8+DQo8ZyBmaWxsPSJub25lIiBzdHJva2Utd2lkdGg9IjQiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCI+DQo8ZWxsaXBzZSBjeD0iNTAiIGN5PSI1MCIgcng9IjM0IiByeT0iMTQiIHN0cm9rZT0iIzk4QThDMCIgdHJhbnNmb3JtPSJyb3RhdGUoMCA1MCA1MCkiLz4NCjxlbGxpcHNlIGN4PSI1MCIgY3k9IjUwIiByeD0iMzQiIHJ5PSIxNCIgc3Ryb2tlPSIjNkE1RkE4IiB0cmFuc2Zvcm09InJvdGF0ZSg2MCA1MCA1MCkiLz4NCjxlbGxpcHNlIGN4PSI1MCIgY3k9IjUwIiByeD0iMzQiIHJ5PSIxNCIgc3Ryb2tlPSIjNEZCMEM2IiB0cmFuc2Zvcm09InJvdGF0ZSgxMjAgNTAgNTApIi8+DQo8L2c+DQo8Y2lyY2xlIGN4PSI1MCIgY3k9IjUwIiByPSI3IiBmaWxsPSIjRkZGRkZGIi8+DQo8Y2lyY2xlIGN4PSI1MCIgY3k9IjUwIiByPSIzIiBmaWxsPSIjNkE1RkE4Ii8+DQo8L3N2Zz4="
   },
   "engines": {
     "node": ">=20"

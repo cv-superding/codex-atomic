@@ -15,7 +15,7 @@
 
 ## 下载
 
-**[⬇️ 下载 codex-atomic.exe](https://github.com/cv-superding/codex-atomic/releases/latest/download/codex-atomic.exe)**（2.1 MB，单文件，免安装，无运行时依赖）
+**[⬇️ 下载 codex-atomic.exe](https://github.com/cv-superding/codex-atomic/releases/latest/download/codex-atomic.exe)**（约 2 MB，单文件，免安装，无运行时依赖）
 
 旧版 Node + Go 的 113 MB 版本已归档到 [`legacy/`](legacy/)，只作对照。
 

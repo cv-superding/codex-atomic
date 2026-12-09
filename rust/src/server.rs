@@ -915,7 +915,7 @@ async fn handle_ui(
             cred: Arc::new(cred),
             warm_pool,
         };
-        let (stream, response_id) = engine::execute_stream(ctx, parsed.clone());
+        let (stream, _response_id) = engine::execute_stream(ctx, parsed.clone());
         let collected = sse::collect(stream, &model).await;
         let total_ms = util::now_ms() - started;
 

@@ -373,7 +373,7 @@ pub async fn acquire_thread(
 
     if !args.previous_response_id.is_empty() {
         let existing = {
-            let mut mgr = sessions.lock().await;
+            let mgr = sessions.lock().await;
             mgr.get_chain(&args.previous_response_id)
         };
         if let Some(chain) = existing {

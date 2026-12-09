@@ -14,7 +14,7 @@
 | --- | --- | --- |
 | 交付物 | 单个 `codex-atomic.exe` | `standalone.mjs` + Go GUI |
 | 运行时依赖 | 无 | 需要 Node |
-| 体积 | 约 8 MB 级 | 113 MB |
+| 体积 | **2.1 MB**（strip + thin LTO） | 113 MB |
 | 状态文件 | `~/.config/magpie/codex-atomic-state.json` | 同左，**完全互通** |
 
 ```powershell

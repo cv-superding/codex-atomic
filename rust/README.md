@@ -17,7 +17,7 @@ Codex Desktop / Codex CLI / magpie / 任意 SDK
 
 | | Node 版 | Rust 版 |
 | --- | --- | --- |
-| 交付物 | `standalone.mjs`（115 KB 打包脚本）+ Go GUI（13 MB） | 单个 `codex-atomic.exe` |
+| 交付物 | `standalone.mjs`（115 KB 打包脚本）+ Go GUI（13 MB） | 单个 `codex-atomic.exe`（**2.1 MB**） |
 | 运行时 | 需要 Node | 不需要 |
 | 内存占用 | V8 常驻 | 常驻约 10–20 MB |
 | 首次出字 | 依赖 JS 事件循环调度 | 原生 async，线程池逻辑一致 |
@@ -93,3 +93,19 @@ codex-atomic.exe --state D:\atomic.json
 - 状态文件：`~/.config/magpie/codex-atomic-state.json`（`CODEX_ATOMIC_STATE_PATH` 可覆盖）。
 - 凭据：`~/.codex/auth.json` → magpie `logins.json` → 控制台手工 Token，依次回退。
 - 模型目录：`~/.codex/config.toml` 的 `model_catalog_json`；没有则自建 `codex-atomic-models.json`。
+
+## 验证记录
+
+release 二进制（2.11 MB）在本机跑过一轮真实上游回归：
+
+| 用例 | 结果 |
+| --- | --- |
+| `GET /health` | `connected=true`，读到 `~/.codex/auth.json` 的账号与套餐 |
+| `GET /v1/models` | 同步线上目录后返回免费号可见模型 |
+| `POST /v1/chat/completions`（非流式） | 3.8 s 冷启返回，usage 正常（`prompt 9289 / cached 8192`） |
+| `POST /v1/chat/completions`（SSE） | 增量帧 + `finish_reason=stop` + 裸 `data: [DONE]` |
+| `POST /v1/responses` + `function_call` | 返回 `function_call`，`previous_response_id` 回灌 `function_call_output` 后模型续答，`cached_tokens=5760` |
+| `POST /v1/messages`（Anthropic） | `type=message`、`stop_reason=end_turn`、usage 对上 |
+| `~/.codex` 接入 | 隔离 `CODEX_HOME` 下 catalog 追加 8 个 `codex-atomic/*`、保留原有模型、生成 `.bak-codex-atomic` |
+
+已知细微差异：工具调用那一轮的上游 usage 由续跑轮给出，暂停轮本身可能是 0；不影响客户端统计总量。

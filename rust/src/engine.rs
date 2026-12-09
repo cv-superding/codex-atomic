@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 #[derive(Clone, Debug, Default)]
@@ -919,7 +919,7 @@ async fn drive(
             let pending = {
                 let mut mgr = ctx.sessions.lock().await;
                 let p = mgr.pending_turns.get(&thread_id).cloned();
-                if let Some(p) = &p {
+                if p.is_some() {
                     if let Some(entry) = mgr.pending_turns.get_mut(&thread_id) {
                         entry.in_flight = true;
                     }

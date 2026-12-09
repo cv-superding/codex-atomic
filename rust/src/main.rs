@@ -1,5 +1,8 @@
 #![cfg_attr(feature = "gui", windows_subsystem = "windows")]
 #![allow(dead_code)]
+// The SSE renderers are a direct port of the original state machine: several
+// bookkeeping flags are written in every branch but only read in some of them.
+#![allow(unused_assignments)]
 //! Codex Atomic — a lightweight Rust gateway that wraps Codex Cloud's
 //! `aeon_child` thread service as a standard OpenAI / Anthropic compatible API.
 

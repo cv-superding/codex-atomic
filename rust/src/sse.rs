@@ -368,7 +368,7 @@ pub fn sse_body(
     parsed: Parsed,
     response_id: String,
 ) -> Body {
-    let (tx, mut rx) = mpsc::unbounded_channel::<Result<Bytes, Infallible>>();
+    let (tx, rx) = mpsc::unbounded_channel::<Result<Bytes, Infallible>>();
 
     tokio::spawn(async move {
         let mut em = Emitter {
@@ -390,7 +390,6 @@ pub fn sse_body(
         let mut usage: Option<Usage> = None;
         let mut effective_model = parsed.model.clone();
         let mut applied = parsed.service_tier.clone();
-        let mut thread_id = String::new();
         let mut tool_calls: Vec<RenderableToolCall> = vec![];
 
         let mut reasoning_opened = false;
@@ -703,12 +702,7 @@ pub fn sse_body(
             let Some(ev) = next else { break };
 
             match ev {
-                Event::ThreadReady {
-                    thread_id: tid,
-                    applied: ap,
-                    ..
-                } => {
-                    thread_id = tid;
+                Event::ThreadReady { applied: ap, .. } => {
                     if let Some(ap) = ap {
                         applied = ap;
                     }

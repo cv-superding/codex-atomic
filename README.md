@@ -83,11 +83,11 @@ go build -ldflags="-H windowsgui -s -w" -o "Codex Atomic.exe" .
    - 顶部：账号状态、额度进度条（5h / 7d）
    - 中间：协议开关、速度档位、Base URL、模型列表
    - 底部：**「一键配置到 Codex」** 按钮
-4. 点 **「一键配置到 Codex」** → 同时写入：
-   - `~/.codex/atomic.config.toml`（CLI 专用 profile）
-   - `~/.codex/config.toml`（**桌面端/默认配置**，自动备份为 `.bak-codex-atomic`）
-   - `~/.codex/codex-atomic-models.json`（模型目录，桌面端靠它显示模型）
-6. **重启 ChatGPT 桌面端 / Codex**，模型下拉框里就能看到 `GPT-6-Luna (Atomic)` 等条目。
+4. 点 **「追加模型到 Codex」**（推荐，不会影响你已有的 magpie / 其他上游）：把 Atomic 的模型**追加**进当前 `model_catalog_json` 指向的模型目录，原有模型一个不动。
+   - 如果不用 magpie，也可以点 **「接管桌面端」**：把默认 provider 改成 Codex Atomic（会覆盖原 provider，自动备份）。
+   - 点错了？点 **「恢复原配置」** 一键还原。
+5. 无论哪种方式，都会同时生成 `~/.codex/atomic.config.toml`（CLI 专用 profile）。
+6. **重启 ChatGPT 桌面端 / Codex**，模型下拉框里就能看到追加的 `(Atomic)` 条目。
 5. 之后在任意终端：
 
 ```bash

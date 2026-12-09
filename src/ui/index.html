@@ -1275,7 +1275,9 @@
   <footer class="dock">
     <div class="dock-inner">
       <div class="inline">
-        <button type="button" class="link-btn" id="codexSetupBtn">一键配置到 Codex</button>
+        <button type="button" class="link-btn" id="codexSetupBtn">追加模型到 Codex</button>
+        <button type="button" class="link-btn" id="codexTakeoverBtn">接管桌面端</button>
+        <button type="button" class="link-btn" id="codexRestoreBtn">恢复原配置</button>
         <button type="button" class="link-btn" id="copyConfigBtn">复制 JSON</button>
         <button type="button" class="link-btn" id="resetBtn">还原</button>
         <button type="button" class="link-btn" id="reloadBtn">刷新</button>
@@ -2046,19 +2048,42 @@
   $("reloadBtn").addEventListener("click", () => loadState().then(() => toast("已刷新")))
   $("resetBtn").addEventListener("click", () => loadState().then(() => toast("已还原")))
 
-  $("codexSetupBtn").addEventListener("click", async () => {
+  const runCodexSetup = async (takeover) => {
     try {
       const app = appState || {}
       const models = (app.models || []).filter((m) => m.selected).map((m) => m.id)
-      const cfgPath = r => r.configPath || r.profilePath
       const r = await api("/api/ui/codex/setup", {
         method: "POST",
-        body: JSON.stringify({ enabled: true, model: models[0] || "gpt-6-luna" }),
+        body: JSON.stringify({ model: models[0] || "gpt-6-luna", takeover }),
       })
-      toast(`已写入 ${cfgPath(r)}`)
-      alert(`已一键配置到 Codex CLI\n\n配置文件: ${cfgPath(r)}\n备份: ${r.backupCreated ? "已创建 .bak-codex-atomic" : "无原始文件"}\n模型: ${r.model}\n\n用法:\n  ${r.hint}`)
+      toast(takeover ? "已接管桌面端默认 provider" : `已追加 ${r.added?.length || 0} 个模型`)
+      alert(
+        (takeover
+          ? "已接管桌面端（会覆盖原有 provider）\n\n"
+          : "已追加到现有模型列表，原有模型未动\n\n") +
+        `配置文件: ${r.catalogPath}\n` +
+        `模型总数: ${r.catalogCount}\n` +
+        `新增: ${(r.added || []).join(", ")}`
+      )
+      loadState().catch(() => {})
     } catch (err) {
       toast(`配置失败: ${err.message}`)
+    }
+  }
+
+  $("codexSetupBtn").addEventListener("click", () => runCodexSetup(false))
+  $("codexTakeoverBtn").addEventListener("click", () => {
+    if (confirm("接管会把默认 provider 改成 Codex Atomic，原来的 magpie 等配置会失效（可点「恢复原配置」还原）。继续？")) {
+      runCodexSetup(true)
+    }
+  })
+  $("codexRestoreBtn").addEventListener("click", async () => {
+    try {
+      const r = await api("/api/ui/codex/restore", { method: "POST", body: "{}" })
+      toast(r.restored?.length ? `已恢复 ${r.restored.join(", ")}` : "没有可恢复的备份")
+      loadState().catch(() => {})
+    } catch (err) {
+      toast(`恢复失败: ${err.message}`)
     }
   })
 

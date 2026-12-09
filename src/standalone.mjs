@@ -1325,7 +1325,9 @@ const UI_HTML = `<!doctype html>
   <footer class="dock">
     <div class="dock-inner">
       <div class="inline">
-        <button type="button" class="link-btn" id="codexSetupBtn">一键配置到 Codex</button>
+        <button type="button" class="link-btn" id="codexSetupBtn">追加模型到 Codex</button>
+        <button type="button" class="link-btn" id="codexTakeoverBtn">接管桌面端</button>
+        <button type="button" class="link-btn" id="codexRestoreBtn">恢复原配置</button>
         <button type="button" class="link-btn" id="copyConfigBtn">复制 JSON</button>
         <button type="button" class="link-btn" id="resetBtn">还原</button>
         <button type="button" class="link-btn" id="reloadBtn">刷新</button>
@@ -2096,19 +2098,42 @@ const UI_HTML = `<!doctype html>
   $("reloadBtn").addEventListener("click", () => loadState().then(() => toast("已刷新")))
   $("resetBtn").addEventListener("click", () => loadState().then(() => toast("已还原")))
 
-  $("codexSetupBtn").addEventListener("click", async () => {
+  const runCodexSetup = async (takeover) => {
     try {
       const app = appState || {}
       const models = (app.models || []).filter((m) => m.selected).map((m) => m.id)
-      const cfgPath = r => r.configPath || r.profilePath
       const r = await api("/api/ui/codex/setup", {
         method: "POST",
-        body: JSON.stringify({ enabled: true, model: models[0] || "gpt-6-luna" }),
+        body: JSON.stringify({ model: models[0] || "gpt-6-luna", takeover }),
       })
-      toast(\`已写入 \${cfgPath(r)}\`)
-      alert(\`已一键配置到 Codex CLI\\n\\n配置文件: \${cfgPath(r)}\\n备份: \${r.backupCreated ? "已创建 .bak-codex-atomic" : "无原始文件"}\\n模型: \${r.model}\\n\\n用法:\\n  \${r.hint}\`)
+      toast(takeover ? "已接管桌面端默认 provider" : \`已追加 \${r.added?.length || 0} 个模型\`)
+      alert(
+        (takeover
+          ? "已接管桌面端（会覆盖原有 provider）\\n\\n"
+          : "已追加到现有模型列表，原有模型未动\\n\\n") +
+        \`配置文件: \${r.catalogPath}\\n\` +
+        \`模型总数: \${r.catalogCount}\\n\` +
+        \`新增: \${(r.added || []).join(", ")}\`
+      )
+      loadState().catch(() => {})
     } catch (err) {
       toast(\`配置失败: \${err.message}\`)
+    }
+  }
+
+  $("codexSetupBtn").addEventListener("click", () => runCodexSetup(false))
+  $("codexTakeoverBtn").addEventListener("click", () => {
+    if (confirm("接管会把默认 provider 改成 Codex Atomic，原来的 magpie 等配置会失效（可点「恢复原配置」还原）。继续？")) {
+      runCodexSetup(true)
+    }
+  })
+  $("codexRestoreBtn").addEventListener("click", async () => {
+    try {
+      const r = await api("/api/ui/codex/restore", { method: "POST", body: "{}" })
+      toast(r.restored?.length ? \`已恢复 \${r.restored.join(", ")}\` : "没有可恢复的备份")
+      loadState().catch(() => {})
+    } catch (err) {
+      toast(\`恢复失败: \${err.message}\`)
     }
   })
 
@@ -2445,13 +2470,14 @@ export function createDotGateway({
           const selected = (view.models || []).filter((m) => m.selected)
           const modelIds = selected.map((m) => m.id)
           const model = String(body.model || modelIds[0] || "gpt-6-luna")
+          const takeover = body.takeover === true
           const port = Number(process.env.CODEX_ATOMIC_PORT || DEFAULT_LOCAL_PORT)
           const baseUrl = `http://127.0.0.1:${port}/v1`
 
           const codexHome = process.env.CODEX_HOME?.trim() || path.join(os.homedir(), ".codex")
           fs.mkdirSync(codexHome, { recursive: true })
 
-          // ---------- 1) CLI profile (~/.codex/atomic.config.toml) ----------
+          // ---------- 1) CLI profile — never interferes with anything else ----------
           const profilePath = path.join(codexHome, `${profileName}.config.toml`)
           const profileBackup = `${profilePath}.bak`
           let profileOrig = ""
@@ -2473,29 +2499,39 @@ export function createDotGateway({
           ].join("\n")
           fs.writeFileSync(profilePath, profileBlock, "utf8")
 
-          // ---------- 2) Model catalog for the desktop app ----------
-          const catalogName = "codex-atomic-models.json"
-          const catalogPath = path.join(codexHome, catalogName)
-          const efforts = [
-            { effort: "low", description: "" },
-            { effort: "medium", description: "" },
-            { effort: "high", description: "" },
-            { effort: "xhigh", description: "" },
-          ]
-          const catalogModels = (modelIds.length ? modelIds : [model]).map((id, i) => {
+          // ---------- 2) Model catalog — APPEND, never replace ----------
+          const configPath = path.join(codexHome, "config.toml")
+          let cfg = ""
+          try { cfg = fs.readFileSync(configPath, "utf8") } catch { cfg = "" }
+
+          const catalogMatch = cfg.match(/^model_catalog_json\s*=\s*"([^"]+)"/m)
+          const hostCatalog = catalogMatch ? catalogMatch[1] : ""
+          const hostCatalogPath = hostCatalog
+            ? (path.isAbsolute(hostCatalog) ? hostCatalog : path.join(codexHome, hostCatalog))
+            : ""
+          const ownCatalogPath = path.join(codexHome, "codex-atomic-models.json")
+
+          // Prefer merging into the host (e.g. magpie) catalog so its models stay intact.
+          let targetCatalog = ""
+          if (hostCatalogPath && fs.existsSync(hostCatalogPath)) targetCatalog = hostCatalogPath
+          else if (fs.existsSync(ownCatalogPath)) targetCatalog = ownCatalogPath
+
+          let merged = 0
+          let added = []
+          const entryBuilder = (tpl, id, idx) => {
             const label = (selected.find((m) => m.id === id)?.name || id)
               .replace(/^Codex Atomic\s*·\s*/i, "")
-            return {
-              slug: `codex-atomic/${id}`,
-              display_name: `${label} (Atomic)`,
-              description: `${label} via Codex Atomic local gateway`,
-              base_instructions: "You are a coding agent running in the Codex CLI, a terminal-based coding assistant. Be precise, safe, and helpful. Follow the user's instructions, use the provided tools when needed, and keep responses concise.",
+            const base = tpl ? { ...tpl } : {
               default_reasoning_level: "high",
-              supported_reasoning_levels: efforts,
+              supported_reasoning_levels: [
+                { effort: "low", description: "" },
+                { effort: "medium", description: "" },
+                { effort: "high", description: "" },
+                { effort: "xhigh", description: "" },
+              ],
               shell_type: "unified_exec",
               visibility: "list",
               supported_in_api: true,
-              priority: 1 + i,
               support_verbosity: false,
               default_verbosity: null,
               apply_patch_tool_type: "freeform",
@@ -2510,82 +2546,123 @@ export function createDotGateway({
               supports_parallel_tool_calls: true,
               supports_reasoning_summaries: true,
               multi_agent_version: "v2",
-              auto_review_model_override: `codex-atomic/${id}`,
+              base_instructions:
+                "You are a coding agent running in the Codex CLI, a terminal-based coding assistant. Be precise, safe, and helpful.",
             }
-          })
-          fs.writeFileSync(catalogPath, JSON.stringify({ models: catalogModels }, null, 2), "utf8")
-
-          // ---------- 3) Main config.toml (desktop app reads this) ----------
-          const configPath = path.join(codexHome, "config.toml")
-          const configBackup = `${configPath}.bak-codex-atomic`
-          let cfg = ""
-          try { cfg = fs.readFileSync(configPath, "utf8") } catch { cfg = "" }
-          if (cfg && !fs.existsSync(configBackup)) fs.writeFileSync(configBackup, cfg, "utf8")
-
-          // Replace top-level scalar keys in place (they must precede any [table]).
-          const setTopKey = (text, keyName, value) => {
-            const re = new RegExp(`^${keyName}\\s*=\\s*.*$`, "m")
-            const line = `${keyName} = ${JSON.stringify(value)}`
-            if (re.test(text)) return text.replace(re, line)
-            // Insert after the last leading top-level assignment/comment block.
-            const lines = text.split("\n")
-            let idx = 0
-            for (let i = 0; i < lines.length; i++) {
-              const l = lines[i].trim()
-              if (l.startsWith("[") || l === "") { if (idx === 0) idx = i; break }
-              idx = i + 1
-            }
-            lines.splice(idx, 0, line)
-            return lines.join("\n")
+            base.slug = `codex-atomic/${id}`
+            base.display_name = `${label} (Atomic)`
+            base.description = `${label} via Codex Atomic local gateway`
+            base.priority = 900 + idx
+            base.auto_review_model_override = base.slug
+            return base
           }
 
-          if (cfg) {
+          if (targetCatalog) {
+            try {
+              const rawCatalog = JSON.parse(fs.readFileSync(targetCatalog, "utf8"))
+              const list = Array.isArray(rawCatalog.models) ? rawCatalog.models : []
+              const tpl = list.find((m) => !String(m.slug || "").startsWith("codex-atomic/")) || list[0] || null
+              const kept = list.filter((m) => !String(m.slug || "").startsWith("codex-atomic/"))
+              const newEntries = (modelIds.length ? modelIds : [model]).map((id, i) => entryBuilder(tpl, id, i))
+              rawCatalog.models = kept.concat(newEntries)
+              const catBackup = `${targetCatalog}.bak-codex-atomic`
+              if (!fs.existsSync(catBackup)) fs.writeFileSync(catBackup, JSON.stringify({ models: list }, null, 2), "utf8")
+              fs.writeFileSync(targetCatalog, JSON.stringify(rawCatalog, null, 1), "utf8")
+              merged = rawCatalog.models.length
+              added = newEntries.map((e) => e.slug)
+            } catch { /* fall through to takeover path */ }
+          }
+
+          // No host catalog to merge into: create our own and point the config at it.
+          if (!merged) {
+            const entries = (modelIds.length ? modelIds : [model]).map((id, i) => entryBuilder(null, id, i))
+            fs.writeFileSync(ownCatalogPath, JSON.stringify({ models: entries }, null, 2), "utf8")
+            targetCatalog = ownCatalogPath
+            merged = entries.length
+            added = entries.map((e) => e.slug)
+            if (!hostCatalog) {
+              cfg = cfg ? cfg.replace(/^/, `model_catalog_json = "codex-atomic-models.json"\n`) : ""
+              fs.writeFileSync(configPath, cfg, "utf8")
+            }
+          }
+
+          // ---------- 3) Optional takeover: point the default provider at us ----------
+          let tookOver = false
+          if (takeover && cfg) {
+            const configBackup = `${configPath}.bak-codex-atomic`
+            if (!fs.existsSync(configBackup)) fs.writeFileSync(configBackup, cfg, "utf8")
+            const setTopKey = (text, keyName, value) => {
+              const re = new RegExp(`^${keyName}\\s*=\\s*.*$`, "m")
+              const line = `${keyName} = ${JSON.stringify(value)}`
+              if (re.test(text)) return text.replace(re, line)
+              return line + "\n" + text
+            }
             cfg = setTopKey(cfg, "model", `codex-atomic/${model}`)
             cfg = setTopKey(cfg, "model_provider", "codex-atomic")
-            cfg = setTopKey(cfg, "model_catalog_json", catalogName)
-          }
+            cfg = setTopKey(cfg, "model_catalog_json", path.basename(targetCatalog))
 
-          const markerStart = "# >>> codex-atomic managed start >>>"
-          const markerEnd = "# <<< codex-atomic managed end <<<"
-          const providerBlock = [
-            markerStart,
-            `[model_providers.codex-atomic]`,
-            `name = "Codex Atomic"`,
-            `base_url = "${baseUrl}"`,
-            `wire_api = "responses"`,
-            `requires_openai_auth = true`,
-            `experimental_bearer_token = "${key}"`,
-            markerEnd,
-          ].join("\n")
-
-          const existingStart = cfg.indexOf(markerStart)
-          if (existingStart >= 0) {
-            const existingEnd = cfg.indexOf(markerEnd, existingStart)
-            if (existingEnd >= 0) {
-              cfg = cfg.slice(0, existingStart) + providerBlock + cfg.slice(existingEnd + markerEnd.length)
+            const markerStart = "# >>> codex-atomic managed start >>>"
+            const markerEnd = "# <<< codex-atomic managed end <<<"
+            const providerBlock = [
+              markerStart,
+              `[model_providers.codex-atomic]`,
+              `name = "Codex Atomic"`,
+              `base_url = "${baseUrl}"`,
+              `wire_api = "responses"`,
+              `requires_openai_auth = true`,
+              `experimental_bearer_token = "${key}"`,
+              markerEnd,
+            ].join("\n")
+            const i0 = cfg.indexOf(markerStart)
+            if (i0 >= 0) {
+              const i1 = cfg.indexOf(markerEnd, i0)
+              cfg = i1 >= 0
+                ? cfg.slice(0, i0) + providerBlock + cfg.slice(i1 + markerEnd.length)
+                : cfg.slice(0, i0) + providerBlock
             } else {
-              cfg = cfg.slice(0, existingStart) + providerBlock
+              cfg = cfg.replace(/\s*$/, "") + "\n\n" + providerBlock + "\n"
             }
-          } else {
-            cfg = cfg.replace(/\s*$/, "") + "\n\n" + providerBlock + "\n"
+            fs.writeFileSync(configPath, cfg, "utf8")
+            tookOver = true
           }
-          fs.writeFileSync(configPath, cfg, "utf8")
 
           store.update({ port, baseUrl })
 
           return sendJSON(res, 200, {
             ok: true,
+            mode: tookOver ? "takeover" : "append",
             configPath,
             profilePath,
-            catalogPath,
-            backupCreated: fs.existsSync(configBackup),
+            catalogPath: targetCatalog,
+            catalogCount: merged,
+            added,
+            tookOver,
+            backupCreated: fs.existsSync(`${targetCatalog}.bak-codex-atomic`),
             providerId: "codex-atomic",
             profileName,
-            model: `codex-atomic/${model}`,
+            model,
             baseUrl,
             models: modelIds,
-            hint: `桌面端请重启 ChatGPT / Codex 后重新选择模型；CLI 用 codex -p ${profileName}`,
+            hint: tookOver
+              ? "已接管默认 provider，重启桌面端生效"
+              : `已把 ${added.length} 个模型追加进现有列表（原有模型未动）；CLI 可用 codex -p ${profileName}`,
           })
+        }
+
+        if (method === "POST" && pathname === "/api/ui/codex/restore") {
+          const codexHome = process.env.CODEX_HOME?.trim() || path.join(os.homedir(), ".codex")
+          const restored = []
+          for (const [bak, target] of [
+            [path.join(codexHome, "config.toml.bak-codex-atomic"), path.join(codexHome, "config.toml")],
+            [path.join(codexHome, "magpie-models.json.bak-codex-atomic"), path.join(codexHome, "magpie-models.json")],
+            [path.join(codexHome, "codex-atomic-models.json.bak-codex-atomic"), path.join(codexHome, "codex-atomic-models.json")],
+          ]) {
+            if (fs.existsSync(bak)) {
+              fs.copyFileSync(bak, target)
+              restored.push(path.basename(target))
+            }
+          }
+          return sendJSON(res, 200, { ok: true, restored })
         }
 
         if (method === "POST" && pathname === "/api/ui/accounts") {

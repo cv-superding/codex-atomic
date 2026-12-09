@@ -1,0 +1,1440 @@
+//! HTTP surface: the OpenAI/Anthropic compatible gateway, the embedded console
+//! UI and its control API, plus the `~/.codex` one-click wiring.
+
+use crate::auth;
+use crate::config;
+use crate::engine::{self, EngineCtx, Event};
+use crate::rpc;
+use crate::session::{SessionManager, SharedSessions};
+use crate::sse;
+use crate::state::StateStore;
+use crate::translate::{self, Defaults, Parsed};
+use crate::util;
+use axum::body::{to_bytes, Body};
+use axum::http::{header, HeaderValue, Request, StatusCode};
+use axum::response::{IntoResponse, Response};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub const UI_HTML: &str = include_str!("../ui/index.html");
+const MAX_BODY: usize = 10 * 1024 * 1024;
+
+pub struct AppState {
+    pub store: Mutex<StateStore>,
+    pub sessions: SharedSessions,
+    pub ui_token: String,
+    pub client: reqwest::Client,
+    pub port: u16,
+    pub host: String,
+    pub started_at: std::time::Instant,
+}
+
+pub type Shared = Arc<AppState>;
+
+static GLOBAL: std::sync::OnceLock<Shared> = std::sync::OnceLock::new();
+
+pub fn set_global(state: Shared) {
+    let _ = GLOBAL.set(state);
+}
+
+pub fn build_client() -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .user_agent(config::CODEX_USER_AGENT);
+
+    // Prefer an explicit proxy; otherwise fall back to a live local one when
+    // the inherited environment points at a dead port.
+    let mut proxy_url = util::non_empty(std::env::var("CODEX_ATOMIC_PROXY").ok().as_deref());
+    if proxy_url.is_none() {
+        let current = std::env::var("HTTPS_PROXY")
+            .or_else(|_| std::env::var("https_proxy"))
+            .unwrap_or_default();
+        let dead = ["63422", "60095", "60430"]
+            .iter()
+            .any(|p| current.contains(p));
+        if current.trim().is_empty() || dead {
+            proxy_url = Some("http://127.0.0.1:7897".to_string());
+        }
+    }
+    if let Some(url) = proxy_url {
+        if let Ok(proxy) = reqwest::Proxy::all(&url) {
+            builder = builder.proxy(proxy);
+        }
+    }
+    builder.build().unwrap_or_default()
+}
+
+fn cors_origin(req: &Request<Body>) -> String {
+    let origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if origin == "null" {
+        return "null".into();
+    }
+    let lower = origin.to_lowercase();
+    for prefix in ["http://", "https://"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let host = rest.split('/').next().unwrap_or("");
+            let host_no_port = host.split(':').next().unwrap_or("");
+            if matches!(host_no_port, "127.0.0.1" | "localhost" | "[::1]") {
+                return origin.to_string();
+            }
+        }
+    }
+    "*".into()
+}
+
+fn with_cors(mut resp: Response, origin: &str) -> Response {
+    let h = resp.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(origin) {
+        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, v);
+    }
+    h.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static(
+            "Authorization, Content-Type, X-Api-Key, X-UI-Token, X-Codex-Service-Tier, Anthropic-Version",
+        ),
+    );
+    h.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, PUT, DELETE, OPTIONS"),
+    );
+    h.insert(header::VARY, HeaderValue::from_static("Origin"));
+    resp
+}
+
+pub fn json_response(status: StatusCode, value: Value, origin: &str) -> Response {
+    let body = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+    let resp = (
+        status,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json; charset=utf-8"),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+        body,
+    )
+        .into_response();
+    with_cors(resp, origin)
+}
+
+fn error_body(message: impl Into<String>, ty: &str) -> Value {
+    json!({ "error": { "message": message.into(), "type": ty } })
+}
+
+fn extract_caller_token(req: &Request<Body>) -> String {
+    let auth = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if auth.len() > 7 && auth[..7].eq_ignore_ascii_case("bearer ") {
+        return auth[7..].trim().to_string();
+    }
+    req.headers()
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+async fn read_json_body(req: Request<Body>) -> Result<Value, Response> {
+    let bytes = to_bytes(req.into_body(), MAX_BODY)
+        .await
+        .map_err(|e| {
+            json_response(
+                StatusCode::BAD_REQUEST,
+                error_body(format!("Request body error: {e}"), "invalid_request_error"),
+                "*",
+            )
+        })?;
+    if bytes.is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_slice::<Value>(&bytes).map_err(|_| {
+        json_response(
+            StatusCode::BAD_REQUEST,
+            error_body("Invalid JSON body", "invalid_request_error"),
+            "*",
+        )
+    })
+}
+
+impl AppState {
+    pub fn state_snapshot(&self) -> Value {
+        let store = self.store.lock().unwrap();
+        store.public_view()
+    }
+
+    pub fn state_raw(&self) -> Value {
+        let store = self.store.lock().unwrap();
+        store.get().clone()
+    }
+
+    pub async fn upstream_cred(&self) -> Option<auth::Cred> {
+        let stored = {
+            let raw = self.state_raw();
+            raw.get("upstreamAuth").cloned().filter(|v| !v.is_null())
+        };
+        let allow_local = stored.is_none();
+        auth::resolve_upstream_credential(&self.client, stored.as_ref(), allow_local)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    pub async fn upstream_summary(&self) -> Value {
+        let auth_path = config::codex_auth_path();
+        let exists = auth_path.exists();
+        match self.upstream_cred().await {
+            None => json!({
+                "connected": false,
+                "source": "none",
+                "codexAuthPath": auth_path.display().to_string(),
+                "codexAuthExists": exists,
+            }),
+            Some(cred) => {
+                let manual = {
+                    let raw = self.state_raw();
+                    raw.get("upstreamAuth")
+                        .and_then(|v| v.get("source"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                };
+                json!({
+                    "connected": true,
+                    "source": manual.unwrap_or_else(|| "codex-cli".into()),
+                    "email": cred.email,
+                    "accountId": cred.account_id,
+                    "plan": cred.plan,
+                    "expires": cred.expires,
+                    "maskedToken": util::mask_secret(&cred.access_token),
+                    "codexAuthPath": auth_path.display().to_string(),
+                    "codexAuthExists": exists,
+                })
+            }
+        }
+    }
+
+    fn defaults(&self) -> Defaults {
+        let raw = self.state_raw();
+        let effort = util::get_string(&raw, "defaultEffort");
+        let tier = util::get_string(&raw, "defaultServiceTier");
+        Defaults {
+            default_effort: config::normalize_effort(Some(&effort), "medium"),
+            default_service_tier: config::normalize_service_tier(Some(&tier), None),
+            header_service_tier: None,
+            reasoning_summary: raw
+                .get("reasoningSummary")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+        }
+    }
+}
+
+pub async fn handle(req: Request<Body>) -> Response {
+    let Some(state) = GLOBAL.get().cloned() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "gateway not initialised").into_response();
+    };
+    handle_inner(state, req).await
+}
+
+/// Same as [`handle`] with an explicit state handle, for `tower::service_fn`.
+pub async fn handle_with(state: Shared, req: Request<Body>) -> Response {
+    handle_inner(state, req).await
+}
+
+async fn handle_inner(state: Shared, req: Request<Body>) -> Response {
+    let origin = cors_origin(&req);
+    let method = req.method().as_str().to_uppercase();
+    let path = req
+        .uri()
+        .path()
+        .trim_end_matches('/')
+        .to_string()
+        .to_string();
+    let path = if path.is_empty() { "/".to_string() } else { path };
+    let query: std::collections::HashMap<String, String> = req
+        .uri()
+        .query()
+        .map(|q| {
+            q.split('&')
+                .filter_map(|pair| {
+                    let mut it = pair.splitn(2, '=');
+                    let k = it.next().unwrap_or("").to_string();
+                    let v = it.next().unwrap_or("").to_string();
+                    if k.is_empty() {
+                        None
+                    } else {
+                        Some((k, urldecode(&v)))
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if method == "OPTIONS" {
+        return with_cors(StatusCode::NO_CONTENT.into_response(), &origin);
+    }
+
+    // --- health ---
+    if method == "GET" && path == "/health" {
+        let upstream = state.upstream_summary().await;
+        let raw = state.state_raw();
+        let default_tier = {
+            let t = util::get_string(&raw, "defaultServiceTier");
+            if t.is_empty() {
+                "default".to_string()
+            } else {
+                t
+            }
+        };
+        return json_response(
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "provider": config::PROVIDER_ID,
+                "version": env!("CARGO_PKG_VERSION"),
+                "enabled": raw.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
+                "defaultServiceTier": default_tier,
+                "port": state.port,
+                "uptimeSec": state.started_at.elapsed().as_secs(),
+                "upstream": upstream,
+            }),
+            &origin,
+        );
+    }
+
+    // --- console UI ---
+    if method == "GET" && path == "/v1" {
+        return with_cors(
+            (
+                StatusCode::FOUND,
+                [(header::LOCATION, HeaderValue::from_static("/"))],
+                "",
+            )
+                .into_response(),
+            &origin,
+        );
+    }
+    if method == "GET" && matches!(path.as_str(), "/" | "/index.html" | "/ui") {
+        let html = UI_HTML.replace("__UI_TOKEN_PLACEHOLDER__", &state.ui_token);
+        return with_cors(
+            (
+                StatusCode::OK,
+                [
+                    (
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/html; charset=utf-8"),
+                    ),
+                    (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+                    (
+                        header::HeaderName::from_static("x-content-type-options"),
+                        HeaderValue::from_static("nosniff"),
+                    ),
+                ],
+                html,
+            )
+                .into_response(),
+            &origin,
+        );
+    }
+
+    // --- control API ---
+    if path.starts_with("/api/ui/") {
+        let header_token = req
+            .headers()
+            .get("x-ui-token")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let token = if header_token.is_empty() {
+            query.get("token").cloned().unwrap_or_default()
+        } else {
+            header_token
+        };
+        if token != state.ui_token {
+            return json_response(
+                StatusCode::FORBIDDEN,
+                json!({ "error": "Invalid UI token" }),
+                &origin,
+            );
+        }
+        return handle_ui(&state, &method, &path, req, &origin).await;
+    }
+
+    // --- OpenAI / Anthropic compatible surface ---
+    let raw_state = state.state_raw();
+    if !raw_state
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+    {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            error_body(
+                "Codex Atomic provider is currently disabled",
+                "service_unavailable",
+            ),
+            &origin,
+        );
+    }
+
+    let token = extract_caller_token(&req);
+    let allowed = {
+        let store = state.store.lock().unwrap();
+        store.is_valid_caller_key(&token)
+    };
+    if !allowed {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            error_body("Invalid Codex Atomic caller API key", "authentication_error"),
+            &origin,
+        );
+    }
+
+    let Some(cred) = state.upstream_cred().await else {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            error_body(
+                format!(
+                    "Codex upstream credentials unavailable. Sign in to Codex Desktop/CLI ({}) or configure a token in the Codex Atomic UI.",
+                    config::codex_auth_path().display()
+                ),
+                "authentication_error",
+            ),
+            &origin,
+        );
+    };
+
+    if method == "GET" && matches!(path.as_str(), "/v1/models" | "/models") {
+        let live = rpc::list_live_models(&state.client, &cred)
+            .await
+            .unwrap_or_default();
+        if !live.is_empty() {
+            let mut store = state.store.lock().unwrap();
+            store.sync_models(&live);
+        }
+        let models = {
+            let store = state.store.lock().unwrap();
+            let all = store
+                .get()
+                .get("models")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let selected: Vec<Value> = all
+                .iter()
+                .filter(|m| m.get("selected").and_then(|v| v.as_bool()).unwrap_or(false))
+                .cloned()
+                .collect();
+            if !selected.is_empty() {
+                selected
+            } else if !all.is_empty() {
+                all
+            } else {
+                config::default_models().iter().map(|m| m.to_json(true)).collect()
+            }
+        };
+        return json_response(
+            StatusCode::OK,
+            sse::build_models_list_response(&models),
+            &origin,
+        );
+    }
+
+    let is_completion = method == "POST"
+        && matches!(
+            path.as_str(),
+            "/v1/responses"
+                | "/responses"
+                | "/v1/chat/completions"
+                | "/chat/completions"
+                | "/v1/messages"
+                | "/messages"
+        );
+
+    if is_completion {
+        let header_tier = req
+            .headers()
+            .get("x-codex-service-tier")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let body = match read_json_body(req).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+
+        let mut defaults = state.defaults();
+        defaults.header_service_tier = header_tier;
+
+        let parsed = if path.ends_with("/responses") {
+            translate::parse_responses(&body, &defaults)
+        } else if path.ends_with("/messages") {
+            translate::parse_anthropic(&body, &defaults)
+        } else {
+            translate::parse_chat(&body, &defaults)
+        };
+
+        let warm_pool = {
+            let raw = state.state_raw();
+            raw.get("warmThreadPool").and_then(|v| v.as_bool()).unwrap_or(true)
+        };
+
+        let ctx = EngineCtx {
+            client: state.client.clone(),
+            sessions: state.sessions.clone(),
+            cred: Arc::new(cred),
+            warm_pool,
+        };
+
+        let (stream, response_id) = engine::execute_stream(ctx, parsed.clone());
+
+        if parsed.stream {
+            let body = sse::sse_body(stream, parsed, response_id);
+            let resp = Response::builder()
+                .status(StatusCode::OK)
+                .header(
+                    header::CONTENT_TYPE,
+                    "text/event-stream; charset=utf-8",
+                )
+                .header(header::CACHE_CONTROL, "no-cache, no-transform")
+                .header(header::CONNECTION, "keep-alive")
+                .body(body)
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            return with_cors(resp, &origin);
+        }
+
+        let mut collected = sse::collect(stream, &parsed.model).await;
+        if let Some(err) = collected.error.clone() {
+            if collected.turn_error.is_none() {
+                collected.turn_error = Some(err);
+            }
+        }
+        if collected.turn_error.is_some() {
+            let msg = collected.turn_error.clone().unwrap_or_default();
+            return json_response(StatusCode::BAD_GATEWAY, error_body(msg, "server_error"), &origin);
+        }
+        if let Some(usage) = collected.usage.clone() {
+            let mut store = state.store.lock().unwrap();
+            store.record_usage(&collected.effective_model, Some(&usage.to_json()));
+        }
+        let body = sse::render_json(&parsed, &collected, &response_id);
+        return json_response(StatusCode::OK, body, &origin);
+    }
+
+    json_response(
+        StatusCode::NOT_FOUND,
+        error_body(format!("Not found: {method} {path}"), "not_found"),
+        &origin,
+    )
+}
+
+async fn handle_ui(
+    state: &Shared,
+    method: &str,
+    path: &str,
+    req: Request<Body>,
+    origin: &str,
+) -> Response {
+    // GET /api/ui/state
+    if method == "GET" && path == "/api/ui/state" {
+        let upstream = state.upstream_summary().await;
+        let mut rate_limits = Value::Null;
+        let mut up = upstream;
+        if up.get("connected").and_then(|v| v.as_bool()).unwrap_or(false) {
+            if let Some(cred) = state.upstream_cred().await {
+                match rpc::read_rate_limits(&state.client, &cred).await {
+                    Ok(rl) => {
+                        rate_limits = rl.unwrap_or(Value::Null);
+                        up["verified"] = json!(true);
+                    }
+                    Err(e) => {
+                        up["verified"] = json!(false);
+                        up["error"] = json!(e.message);
+                    }
+                }
+            }
+        }
+        return json_response(
+            StatusCode::OK,
+            json!({ "state": state.state_snapshot(), "upstream": up, "rateLimits": rate_limits }),
+            origin,
+        );
+    }
+
+    if method == "POST" && path == "/api/ui/state" {
+        let patch = match read_json_body(req).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+        {
+            let mut store = state.store.lock().unwrap();
+            store.update(&patch);
+        }
+        return json_response(
+            StatusCode::OK,
+            json!({ "ok": true, "state": state.state_snapshot() }),
+            origin,
+        );
+    }
+
+    if method == "POST" && path == "/api/ui/auth/sync-local" {
+        let Some(local) = auth::read_local_codex_auth(None) else {
+            return json_response(
+                StatusCode::NOT_FOUND,
+                json!({ "error": format!("未找到本地 Codex 登录文件: {}", config::codex_auth_path().display()) }),
+                origin,
+            );
+        };
+        let models = rpc::list_live_models(&state.client, &local)
+            .await
+            .unwrap_or_default();
+        {
+            let mut store = state.store.lock().unwrap();
+            store.update(&json!({ "upstreamAuth": Value::Null }));
+            if !models.is_empty() {
+                store.sync_models(&models);
+            }
+        }
+        let rate_limits = rpc::read_rate_limits(&state.client, &local)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(Value::Null);
+        return json_response(
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "upstream": state.upstream_summary().await,
+                "modelsCount": models.len(),
+                "rateLimits": rate_limits,
+                "state": state.state_snapshot(),
+            }),
+            origin,
+        );
+    }
+
+    if method == "POST" && path == "/api/ui/auth/manual" {
+        let body = match read_json_body(req).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+        let mut access_token = util::get_string(&body, "accessToken").trim().to_string();
+        let mut refresh = util::get_string(&body, "refreshToken").trim().to_string();
+        let mut account_id = util::get_string(&body, "accountId").trim().to_string();
+        if access_token.starts_with('{') {
+            if let Ok(blob) = serde_json::from_str::<Value>(&access_token) {
+                let t = blob.get("tokens").filter(|v| v.is_object()).unwrap_or(&blob);
+                access_token = {
+                    let a = util::get_string(t, "access_token");
+                    if a.trim().is_empty() {
+                        util::get_string(t, "accessToken")
+                    } else {
+                        a
+                    }
+                }
+                .trim()
+                .to_string();
+                if refresh.is_empty() {
+                    let r = util::get_string(t, "refresh_token");
+                    refresh = if r.trim().is_empty() {
+                        util::get_string(t, "refreshToken")
+                    } else {
+                        r
+                    }
+                    .trim()
+                    .to_string();
+                }
+                if account_id.is_empty() {
+                    let a = util::get_string(t, "account_id");
+                    account_id = if a.trim().is_empty() {
+                        util::get_string(t, "accountId")
+                    } else {
+                        a
+                    }
+                    .trim()
+                    .to_string();
+                }
+            }
+        }
+        if access_token.is_empty() {
+            {
+                let mut store = state.store.lock().unwrap();
+                store.update(&json!({ "upstreamAuth": Value::Null }));
+            }
+            let upstream = state.upstream_summary().await;
+            return json_response(
+                StatusCode::OK,
+                json!({ "ok": true, "upstream": upstream }),
+                origin,
+            );
+        }
+        let meta = auth::extract_token_meta(&access_token, "", &account_id);
+        let cred = json!({
+            "accessToken": access_token,
+            "refreshToken": refresh,
+            "accountId": meta.account_id,
+            "email": meta.email,
+            "plan": meta.plan,
+            "expires": meta.expires,
+            "source": "manual",
+        });
+        let probe = auth::Cred {
+            access_token: util::get_string(&cred, "accessToken"),
+            refresh_token: util::get_string(&cred, "refreshToken"),
+            account_id: util::get_string(&cred, "accountId"),
+            email: util::get_string(&cred, "email"),
+            plan: util::get_string(&cred, "plan"),
+            expires: cred.get("expires").and_then(|v| v.as_i64()).unwrap_or(0),
+            ..Default::default()
+        };
+        if let Err(e) = rpc::list_live_models(&state.client, &probe).await {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": e.message }),
+                origin,
+            );
+        }
+        {
+            let mut store = state.store.lock().unwrap();
+            store.update(&json!({ "upstreamAuth": cred }));
+        }
+        return json_response(
+            StatusCode::OK,
+            json!({ "ok": true, "upstream": state.upstream_summary().await }),
+            origin,
+        );
+    }
+
+    if method == "POST" && path == "/api/ui/codex/setup" {
+        let body = match read_json_body(req).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+        return json_response(StatusCode::OK, setup_codex(state, &body), origin);
+    }
+
+    if method == "POST" && path == "/api/ui/codex/restore" {
+        let home = config::codex_home();
+        let mut restored: Vec<String> = vec![];
+        for name in ["config.toml", "magpie-models.json", "codex-atomic-models.json"] {
+            let target = home.join(name);
+            let bak = home.join(format!("{name}.bak-codex-atomic"));
+            if bak.exists() {
+                if std::fs::copy(&bak, &target).is_ok() {
+                    restored.push(name.to_string());
+                }
+            }
+        }
+        return json_response(StatusCode::OK, json!({ "ok": true, "restored": restored }), origin);
+    }
+
+    if method == "POST" && path == "/api/ui/accounts" {
+        let body = match read_json_body(req).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+        let key = util::non_empty(body.get("key").and_then(|v| v.as_str()));
+        let label = util::get_string(&body, "label");
+        let account = {
+            let mut store = state.store.lock().unwrap();
+            store.add_account(key.as_deref(), &label)
+        };
+        return json_response(
+            StatusCode::OK,
+            json!({ "ok": true, "account": account, "state": state.state_snapshot() }),
+            origin,
+        );
+    }
+
+    if path.starts_with("/api/ui/accounts/") {
+        let id = urldecode(path.trim_start_matches("/api/ui/accounts/"));
+        if method == "PUT" {
+            let body = match read_json_body(req).await {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let result = {
+                let mut store = state.store.lock().unwrap();
+                store.update_account(&id, &body)
+            };
+            return match result {
+                Ok(account) => json_response(
+                    StatusCode::OK,
+                    json!({ "ok": true, "account": account, "state": state.state_snapshot() }),
+                    origin,
+                ),
+                Err(e) => json_response(StatusCode::NOT_FOUND, json!({ "error": e }), origin),
+            };
+        }
+        if method == "DELETE" {
+            let result = {
+                let mut store = state.store.lock().unwrap();
+                store.remove_account(&id)
+            };
+            return match result {
+                Ok(()) => json_response(
+                    StatusCode::OK,
+                    json!({ "ok": true, "state": state.state_snapshot() }),
+                    origin,
+                ),
+                Err(e) => json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": e }),
+                    origin,
+                ),
+            };
+        }
+    }
+
+    if method == "POST" && path == "/api/ui/models/refresh" {
+        let Some(cred) = state.upstream_cred().await else {
+            return json_response(
+                StatusCode::UNAUTHORIZED,
+                json!({ "error": "尚未连接 Codex 上游凭据（请先同步 ~/.codex/auth.json 或粘贴 Token）" }),
+                origin,
+            );
+        };
+        let live = rpc::list_live_models(&state.client, &cred)
+            .await
+            .unwrap_or_default();
+        if !live.is_empty() {
+            let mut store = state.store.lock().unwrap();
+            store.sync_models(&live);
+        }
+        return json_response(
+            StatusCode::OK,
+            json!({ "ok": true, "count": live.len(), "state": state.state_snapshot() }),
+            origin,
+        );
+    }
+
+    if method == "POST" && path == "/api/ui/models/add" {
+        let body = match read_json_body(req).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+        let id = util::get_string(&body, "id");
+        let display = util::get_string(&body, "displayName");
+        let result = {
+            let mut store = state.store.lock().unwrap();
+            store.add_custom_model(&id, &display)
+        };
+        return match result {
+            Ok(model) => json_response(
+                StatusCode::OK,
+                json!({ "ok": true, "model": model, "state": state.state_snapshot() }),
+                origin,
+            ),
+            Err(e) => json_response(StatusCode::BAD_REQUEST, json!({ "error": e }), origin),
+        };
+    }
+
+    if method == "POST" && path == "/api/ui/detect-protocol" {
+        let body = match read_json_body(req).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+        let Some(cred) = state.upstream_cred().await else {
+            return json_response(
+                StatusCode::UNAUTHORIZED,
+                json!({ "error": "未检测到 Codex 上游登录凭据" }),
+                origin,
+            );
+        };
+        let raw = state.state_raw();
+        let model = config::strip_provider_prefix(&{
+            let m = util::get_string(&body, "model");
+            if !m.is_empty() {
+                m
+            } else {
+                raw.get("models")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| {
+                        a.iter()
+                            .find(|m| m.get("selected").and_then(|v| v.as_bool()).unwrap_or(false))
+                    })
+                    .map(|m| util::get_string(m, "id"))
+                    .unwrap_or_else(|| "gpt-6.2-sol".into())
+            }
+        });
+        let effort = config::normalize_effort(
+            body.get("effort").and_then(|v| v.as_str()),
+            "low",
+        );
+        let default_tier = config::normalize_service_tier(
+            Some(&util::get_string(&raw, "defaultServiceTier")),
+            None,
+        );
+        let raw_tier = body
+            .get("serviceTier")
+            .or_else(|| body.get("service_tier"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .or(default_tier.clone());
+        let requested_tier = config::normalize_service_tier(raw_tier.as_deref(), default_tier.as_deref());
+        let warm_pool = raw
+            .get("warmThreadPool")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+
+        let parsed = Parsed {
+            protocol: translate::Protocol::Responses,
+            model: model.clone(),
+            effort: effort.clone(),
+            service_tier: requested_tier.clone(),
+            stream: false,
+            previous_response_id: String::new(),
+            base_instructions: None,
+            developer_instructions: None,
+            dynamic_tools: vec![],
+            tool_meta: std::collections::HashMap::new(),
+            tool_results: vec![],
+            input_items: vec![json!({ "text": { "text": "Reply with exactly: OK" } })],
+            latest_input_items: None,
+            conversation_prefix_hash: None,
+            config_fingerprint: String::new(),
+            filtered_turns: vec![],
+            output_schema: None,
+            reasoning_summary: false,
+            include_usage: true,
+        };
+        let started = util::now_ms();
+        let ctx = EngineCtx {
+            client: state.client.clone(),
+            sessions: state.sessions.clone(),
+            cred: Arc::new(cred),
+            warm_pool,
+        };
+        let (stream, response_id) = engine::execute_stream(ctx, parsed.clone());
+        let collected = sse::collect(stream, &model).await;
+        let total_ms = util::now_ms() - started;
+
+        if let Some(err) = collected.error.clone() {
+            let mut store = state.store.lock().unwrap();
+            store.record_model_test(
+                &model,
+                json!({ "ok": false, "error": err, "latencyMs": total_ms }),
+            );
+            drop(store);
+            return json_response(
+                StatusCode::BAD_GATEWAY,
+                json!({ "ok": false, "error": err, "state": state.state_snapshot() }),
+                origin,
+            );
+        }
+
+        {
+            let mut store = state.store.lock().unwrap();
+            store.record_model_test(
+                &model,
+                json!({
+                    "ok": true,
+                    "latencyMs": total_ms,
+                    "ttftMs": total_ms,
+                    "effort": effort,
+                    "serviceTier": collected.applied.clone().unwrap_or_else(|| "default".into()),
+                    "text": collected.text.chars().take(80).collect::<String>(),
+                }),
+            );
+        }
+        return json_response(
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "recommendedProtocol": "responses",
+                "supportedProtocols": ["responses", "chat", "anthropic"],
+                "model": collected.effective_model,
+                "effort": effort,
+                "requestedServiceTier": requested_tier.unwrap_or_else(|| "default".into()),
+                "appliedServiceTier": collected.applied.unwrap_or_else(|| "default".into()),
+                "threadId": collected.thread_id,
+                "ttftMs": total_ms,
+                "latencyMs": total_ms,
+                "reply": collected.text,
+                "state": state.state_snapshot(),
+            }),
+            origin,
+        );
+    }
+
+    // NDJSON live test console with raw frame visibility.
+    if method == "POST" && path == "/api/ui/test-stream" {
+        let body = match read_json_body(req).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+        let Some(cred) = state.upstream_cred().await else {
+            return json_response(
+                StatusCode::UNAUTHORIZED,
+                json!({ "error": "未检测到 Codex 上游登录凭据" }),
+                origin,
+            );
+        };
+        let raw = state.state_raw();
+        let model = config::strip_provider_prefix(&{
+            let m = util::get_string(&body, "model");
+            if m.is_empty() { "gpt-6.2-astra".into() } else { m }
+        });
+        let effort = config::normalize_effort(
+            body.get("effort").and_then(|v| v.as_str()),
+            &util::get_string(&raw, "defaultEffort"),
+        );
+        let prompt = {
+            let p = util::get_string(&body, "prompt").trim().to_string();
+            if p.is_empty() { "Reply with exactly: PONG".to_string() } else { p }
+        };
+        let parsed = Parsed {
+            protocol: translate::Protocol::Responses,
+            model: model.clone(),
+            effort: effort.clone(),
+            service_tier: config::normalize_service_tier(
+                body.get("serviceTier").and_then(|v| v.as_str()),
+                config::normalize_service_tier(Some(&util::get_string(&raw, "defaultServiceTier")), None).as_deref(),
+            ),
+            stream: true,
+            previous_response_id: String::new(),
+            base_instructions: None,
+            developer_instructions: util::non_empty(body.get("systemPrompt").and_then(|v| v.as_str())),
+            dynamic_tools: vec![],
+            tool_meta: std::collections::HashMap::new(),
+            tool_results: vec![],
+            input_items: vec![json!({ "text": { "text": prompt } })],
+            latest_input_items: None,
+            conversation_prefix_hash: None,
+            config_fingerprint: String::new(),
+            filtered_turns: vec![],
+            output_schema: None,
+            reasoning_summary: body
+                .get("reasoningSummary")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+            include_usage: true,
+        };
+        let ctx = EngineCtx {
+            client: state.client.clone(),
+            sessions: state.sessions.clone(),
+            cred: Arc::new(cred),
+            warm_pool: body.get("warmPool").and_then(|v| v.as_bool()).unwrap_or(true),
+        };
+        let (mut stream, _rid) = engine::execute_stream(ctx, parsed);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<bytes::Bytes, std::convert::Infallible>>();
+        let started = util::now_ms();
+        tokio::spawn(async move {
+            use futures_util::StreamExt;
+            let mut text = String::new();
+            let mut reasoning = String::new();
+            while let Some(ev) = stream.next().await {
+                let mut v = ev.to_json();
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("elapsedMs".into(), json!(util::now_ms() - started));
+                }
+                if let Event::TextDelta(d) = &ev {
+                    text.push_str(d);
+                }
+                if let Event::ReasoningDelta(d) = &ev {
+                    reasoning.push_str(d);
+                }
+                let line = format!("{v}\n");
+                if tx.send(Ok(bytes::Bytes::from(line))).is_err() {
+                    break;
+                }
+            }
+            let summary = json!({
+                "type": "summary",
+                "ok": true,
+                "text": text,
+                "reasoning": reasoning,
+                "elapsedMs": util::now_ms() - started,
+            });
+            let _ = tx.send(Ok(bytes::Bytes::from(format!("{summary}\n"))));
+        });
+        let resp = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")
+            .header(header::CACHE_CONTROL, "no-cache, no-transform")
+            .body(Body::from_stream(
+                tokio_stream::wrappers::UnboundedReceiverStream::new(rx),
+            ))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        return with_cors(resp, origin);
+    }
+
+    json_response(
+        StatusCode::NOT_FOUND,
+        json!({ "error": format!("Unknown UI route: {method} {path}") }),
+        origin,
+    )
+}
+
+fn urldecode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+// ---------------------------------------------------------------- codex wiring
+
+fn set_top_key(text: &str, key: &str, value: &str) -> String {
+    let quoted = serde_json::to_string(value).unwrap_or_else(|_| format!("\"{value}\""));
+    let mut out: Vec<String> = Vec::new();
+    let mut replaced = false;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if !replaced && trimmed.starts_with(&format!("{key}")) {
+            let after = &trimmed[key.len()..];
+            if after.trim_start().starts_with('=') {
+                out.push(format!("{key} = {quoted}"));
+                replaced = true;
+                continue;
+            }
+        }
+        out.push(line.to_string());
+    }
+    if !replaced {
+        out.insert(0, format!("{key} = {quoted}"));
+    }
+    let mut joined = out.join("\n");
+    if !joined.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
+}
+
+fn find_catalog_path(cfg: &str) -> String {
+    for line in cfg.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("model_catalog_json") {
+            let after = &trimmed["model_catalog_json".len()..];
+            if let Some(eq) = after.find('=') {
+                let rest = after[eq + 1..].trim();
+                if let Some(start) = rest.find('"') {
+                    if let Some(end) = rest[start + 1..].find('"') {
+                        return rest[start + 1..start + 1 + end].to_string();
+                    }
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn entry_builder(template: Option<&Value>, label: &str, slug_id: &str, idx: usize) -> Value {
+    let mut base = match template {
+        Some(t) if t.is_object() => t.clone(),
+        _ => json!({
+            "default_reasoning_level": "high",
+            "supported_reasoning_levels": [
+                { "effort": "low", "description": "" },
+                { "effort": "medium", "description": "" },
+                { "effort": "high", "description": "" },
+                { "effort": "xhigh", "description": "" },
+            ],
+            "shell_type": "unified_exec",
+            "visibility": "list",
+            "supported_in_api": true,
+            "support_verbosity": false,
+            "default_verbosity": Value::Null,
+            "apply_patch_tool_type": "freeform",
+            "truncation_policy": { "mode": "tokens", "limit": 10000 },
+            "experimental_supported_tools": [],
+            "input_modalities": ["text", "image"],
+            "context_window": 1050000,
+            "effective_context_window_percent": 95,
+            "auto_compact_token_limit": 800000,
+            "service_tiers": [],
+            "supports_search_tool": true,
+            "supports_parallel_tool_calls": true,
+            "supports_reasoning_summaries": true,
+            "multi_agent_version": "v2",
+            "base_instructions": "You are a coding agent running in the Codex CLI, a terminal-based coding assistant. Be precise, safe, and helpful.",
+        }),
+    };
+    base["slug"] = json!(format!("codex-atomic/{slug_id}"));
+    base["display_name"] = json!(format!("{label} (Atomic)"));
+    base["description"] = json!(format!("{label} via Codex Atomic local gateway"));
+    base["priority"] = json!(900 + idx);
+    base["auto_review_model_override"] = json!(format!("codex-atomic/{slug_id}"));
+    base
+}
+
+fn setup_codex(state: &Shared, body: &Value) -> Value {
+    let profile_name = "atomic";
+    let (key, selected_models) = {
+        let snapshot = state.state_snapshot();
+        let key = snapshot
+            .get("accounts")
+            .and_then(|v| v.as_array())
+            .and_then(|a| {
+                a.iter()
+                    .find(|x| x.get("active").and_then(|v| v.as_bool()).unwrap_or(false))
+                    .or_else(|| a.first())
+            })
+            .map(|a| util::get_string(a, "key"))
+            .unwrap_or_default();
+        let models: Vec<(String, String)> = snapshot
+            .get("models")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter(|m| m.get("selected").and_then(|v| v.as_bool()).unwrap_or(false))
+                    .map(|m| {
+                        let name = util::get_string(m, "name");
+                        let rest = name.trim_start_matches("Codex Atomic").trim_start();
+                        let label = rest.trim_start_matches('·').trim().to_string();
+                        (util::get_string(m, "id"), label)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        (key, models)
+    };
+
+    let model_ids: Vec<String> = selected_models.iter().map(|(id, _)| id.clone()).collect();
+    let model = {
+        let m = util::get_string(body, "model");
+        if !m.is_empty() {
+            m
+        } else if let Some(first) = model_ids.first() {
+            first.clone()
+        } else {
+            "gpt-6-luna".into()
+        }
+    };
+    let takeover = body.get("takeover").and_then(|v| v.as_bool()).unwrap_or(false);
+    let port = state.port;
+    let base_url = format!("http://127.0.0.1:{port}/v1");
+
+    let codex_home = config::codex_home();
+    let _ = std::fs::create_dir_all(&codex_home);
+
+    // 1) CLI profile, isolated from everything else.
+    let profile_path = codex_home.join(format!("{profile_name}.config.toml"));
+    let profile_backup = PathBuf::from(format!("{}.bak", profile_path.display()));
+    if let Ok(orig) = std::fs::read_to_string(&profile_path) {
+        if !orig.is_empty() && !profile_backup.exists() {
+            let _ = std::fs::write(&profile_backup, orig);
+        }
+    }
+    let profile_block = format!(
+        "# Codex Atomic — generated by the standalone gateway\nmodel = \"{model}\"\nmodel_provider = \"codex-atomic\"\n\n[model_providers.codex-atomic]\nname = \"Codex Atomic\"\nbase_url = \"{base_url}\"\nwire_api = \"responses\"\nrequires_openai_auth = true\nexperimental_bearer_token = \"{key}\"\n"
+    );
+    let _ = std::fs::write(&profile_path, profile_block);
+
+    // 2) Model catalog — append, never replace.
+    let config_path = codex_home.join("config.toml");
+    let mut cfg = std::fs::read_to_string(&config_path).unwrap_or_default();
+    let host_catalog = find_catalog_path(&cfg);
+    let host_catalog_path = if host_catalog.is_empty() {
+        None
+    } else {
+        let p = PathBuf::from(&host_catalog);
+        Some(if p.is_absolute() {
+            p
+        } else {
+            codex_home.join(p)
+        })
+    };
+    let own_catalog_path = codex_home.join("codex-atomic-models.json");
+
+    let mut target_catalog: Option<PathBuf> = host_catalog_path
+        .clone()
+        .filter(|p| p.exists())
+        .or_else(|| own_catalog_path.exists().then(|| own_catalog_path.clone()));
+
+    let mut merged_count = 0usize;
+    let mut added: Vec<String> = vec![];
+
+    if let Some(target) = target_catalog.clone() {
+        if let Ok(text) = std::fs::read_to_string(&target) {
+            if let Ok(raw_catalog) = serde_json::from_str::<Value>(&text) {
+                let list = raw_catalog
+                    .get("models")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let template = list
+                    .iter()
+                    .find(|m| !util::get_string(m, "slug").starts_with("codex-atomic/"))
+                    .cloned();
+                let kept: Vec<Value> = list
+                    .iter()
+                    .filter(|m| !util::get_string(m, "slug").starts_with("codex-atomic/"))
+                    .cloned()
+                    .collect();
+                let ids: Vec<(String, String)> = if selected_models.is_empty() {
+                    vec![(model.clone(), model.clone())]
+                } else {
+                    selected_models.clone()
+                };
+                let new_entries: Vec<Value> = ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (id, label))| entry_builder(template.as_ref(), label, id, i))
+                    .collect();
+                let mut next = kept.clone();
+                next.extend(new_entries.iter().cloned());
+                let mut catalog = raw_catalog.clone();
+                catalog["models"] = Value::Array(next);
+                let backup = PathBuf::from(format!("{}.bak-codex-atomic", target.display()));
+                if !backup.exists() {
+                    let _ = std::fs::write(
+                        &backup,
+                        serde_json::to_string_pretty(&json!({ "models": list }))
+                            .unwrap_or_default(),
+                    );
+                }
+                let _ = std::fs::write(
+                    &target,
+                    serde_json::to_string_pretty(&catalog).unwrap_or_default(),
+                );
+                merged_count = catalog
+                    .get("models")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                added = new_entries
+                    .iter()
+                    .map(|e| util::get_string(e, "slug"))
+                    .collect();
+            }
+        }
+    }
+
+    if merged_count == 0 {
+        let ids: Vec<(String, String)> = if selected_models.is_empty() {
+            vec![(model.clone(), model.clone())]
+        } else {
+            selected_models.clone()
+        };
+        let entries: Vec<Value> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, (id, label))| entry_builder(None, label, id, i))
+            .collect();
+        let _ = std::fs::write(
+            &own_catalog_path,
+            serde_json::to_string_pretty(&json!({ "models": entries })).unwrap_or_default(),
+        );
+        target_catalog = Some(own_catalog_path.clone());
+        merged_count = entries.len();
+        added = entries
+            .iter()
+            .map(|e| util::get_string(e, "slug"))
+            .collect();
+        if host_catalog.is_empty() {
+            cfg = set_top_key(&cfg, "model_catalog_json", "codex-atomic-models.json");
+            let _ = std::fs::write(&config_path, cfg.clone());
+        }
+    }
+
+    // 3) Optional takeover of the default provider.
+    let mut took_over = false;
+    if takeover {
+        let config_backup = PathBuf::from(format!("{}.bak-codex-atomic", config_path.display()));
+        if !config_backup.exists() {
+            let _ = std::fs::write(&config_backup, cfg.clone());
+        }
+        let catalog_name = target_catalog
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "codex-atomic-models.json".into());
+        cfg = set_top_key(&cfg, "model", &format!("codex-atomic/{model}"));
+        cfg = set_top_key(&cfg, "model_provider", "codex-atomic");
+        cfg = set_top_key(&cfg, "model_catalog_json", &catalog_name);
+
+        let marker_start = "# >>> codex-atomic managed start >>>";
+        let marker_end = "# <<< codex-atomic managed end <<<";
+        let provider_block = format!(
+            "{marker_start}\n[model_providers.codex-atomic]\nname = \"Codex Atomic\"\nbase_url = \"{base_url}\"\nwire_api = \"responses\"\nrequires_openai_auth = true\nexperimental_bearer_token = \"{key}\"\n{marker_end}"
+        );
+        if let Some(start) = cfg.find(marker_start) {
+            if let Some(end_rel) = cfg[start..].find(marker_end) {
+                let end = start + end_rel + marker_end.len();
+                cfg = format!("{}{}{}", &cfg[..start], provider_block, &cfg[end..]);
+            } else {
+                cfg = format!("{}{}", &cfg[..start], provider_block);
+            }
+        } else {
+            cfg = format!("{}\n\n{provider_block}\n", cfg.trim_end());
+        }
+        let _ = std::fs::write(&config_path, cfg.clone());
+        took_over = true;
+    }
+
+    {
+        let mut store = state.store.lock().unwrap();
+        store.update(&json!({ "port": port, "baseUrl": base_url }));
+    }
+
+    json!({
+        "ok": true,
+        "mode": if took_over { "takeover" } else { "append" },
+        "configPath": config_path.display().to_string(),
+        "profilePath": profile_path.display().to_string(),
+        "catalogPath": target_catalog.clone().map(|p| p.display().to_string()).unwrap_or_default(),
+        "catalogCount": merged_count,
+        "added": added,
+        "tookOver": took_over,
+        "backupCreated": target_catalog
+            .as_ref()
+            .map(|p| PathBuf::from(format!("{}.bak-codex-atomic", p.display())).exists())
+            .unwrap_or(false),
+        "providerId": "codex-atomic",
+        "profileName": profile_name,
+        "model": model,
+        "baseUrl": base_url,
+        "models": model_ids,
+        "hint": if took_over {
+            "已接管默认 provider，重启桌面端生效".to_string()
+        } else {
+            format!("已把 {} 个模型追加进现有列表（原有模型未动）；CLI 可用 codex -p {profile_name}", added.len())
+        },
+    })
+}
+
+pub fn new_state(port: u16, host: String, state_path: Option<PathBuf>) -> Shared {
+    let store = StateStore::load(state_path, port);
+    Arc::new(AppState {
+        store: Mutex::new(store),
+        sessions: Arc::new(tokio::sync::Mutex::new(SessionManager::new())),
+        ui_token: util::random_hex(16),
+        client: build_client(),
+        port,
+        host,
+        started_at: std::time::Instant::now(),
+    })
+}

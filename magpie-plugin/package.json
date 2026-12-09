@@ -1,0 +1,35 @@
+{
+  "name": "magpie-plugin-codex-atomic",
+  "version": "2.0.0",
+  "description": "Codex Atomic as a magpie model provider — routes GPT-6.x Codex Cloud models through the local codex-atomic gateway.",
+  "type": "module",
+  "main": "extension.js",
+  "files": [
+    "extension.js",
+    "README.md"
+  ],
+  "keywords": [
+    "pi-package",
+    "magpie-plugin",
+    "codex",
+    "openai-compatible",
+    "provider"
+  ],
+  "pi": {
+    "extensions": [
+      "./extension.js"
+    ]
+  },
+  "magpie": {
+    "name": "Codex Atomic",
+    "summary": "把 Codex Cloud 的 GPT-6.x 模型接进 magpie（本地 OpenAI 兼容网关）",
+    "homepage": "https://github.com/cv-superding/codex-atomic",
+    "categories": [
+      "provider"
+    ]
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT"
+}

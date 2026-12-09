@@ -6,6 +6,27 @@
 
 ---
 
+## 🦀 Rust 版（推荐）
+
+仓库现在有两套实现，**功能等价，优先用 Rust 版**：
+
+| | Rust（`rust/`） | Node/Go（`src/`，旧版） |
+| --- | --- | --- |
+| 交付物 | 单个 `codex-atomic.exe` | `standalone.mjs` + Go GUI |
+| 运行时依赖 | 无 | 需要 Node |
+| 体积 | 约 8 MB 级 | 113 MB |
+| 状态文件 | `~/.config/magpie/codex-atomic-state.json` | 同左，**完全互通** |
+
+```powershell
+cd rust
+./build.ps1                 # 产出 rust/target/release/codex-atomic.exe
+./codex-atomic.exe --open   # 起服务并弹出应用窗口
+```
+
+同一个二进制顺带就是 **magpie 插件**的上游：`magpie-plugin/` 里是一个 pi 包，把网关注册为 magpie 的 `codex-atomic` provider。细节见 [`rust/README.md`](rust/README.md) 与 [`magpie-plugin/README.md`](magpie-plugin/README.md)。
+
+---
+
 ## ⚡ 它能干什么
 
 - **不烧 API 额度**：走的是你 ChatGPT 账号自带的 Codex 云端会话额度，不是 OpenAI API 按量计费。免费账号能用 `gpt-6-luna`；Plus / Pro 等付费账号可以无限用 `gpt-6.2-sol`、`gpt-6.2-astra` 等最新模型。

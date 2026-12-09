@@ -537,6 +537,11 @@
   }
   .inline.nowrap { flex-wrap: nowrap; }
   .inline .grow { flex: 1; min-width: 120px; }
+  .inline .unit {
+    font-size: 12px;
+    color: var(--text-tertiary);
+    flex: none;
+  }
 
   /* Buttons */
   .btn {
@@ -765,6 +770,25 @@
   .chip-lat.err {
     background: var(--err-soft);
     color: var(--err-text);
+  }
+  .chip-test {
+    margin-left: 2px;
+    padding: 1px 6px;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    font-size: 11px;
+    line-height: 15px;
+    color: var(--text-tertiary);
+    cursor: pointer;
+    transition: color .15s var(--ease), border-color .15s var(--ease);
+  }
+  .chip-test:hover {
+    color: var(--accent);
+    border-color: var(--accent);
+  }
+  .chip-test.busy {
+    opacity: .6;
+    pointer-events: none;
   }
   .empty-state {
     font-size: 12.5px;
@@ -1218,6 +1242,28 @@
           </div>
         </div>
 
+        <div class="setting-row align-top">
+          <label class="setting-label" for="ctxLimitInput">上下文上限</label>
+          <div class="setting-control">
+            <div class="inline nowrap">
+              <input id="ctxLimitInput" class="mono grow" type="text" inputmode="numeric" placeholder="0 = 跟随模型目录（例如 500000）" autocomplete="off" spellcheck="false">
+              <span class="unit">tokens</span>
+            </div>
+            <div class="subtext">对外声明给客户端的上下文窗口，客户端按这个数字裁剪历史。改的是"声明值"，真实上限仍由上游账号决定。</div>
+          </div>
+        </div>
+
+        <div class="setting-row align-top">
+          <label class="setting-label" for="outLimitInput">输出上限</label>
+          <div class="setting-control">
+            <div class="inline nowrap">
+              <input id="outLimitInput" class="mono grow" type="text" inputmode="numeric" placeholder="0 = 跟随模型目录（例如 128000）" autocomplete="off" spellcheck="false">
+              <span class="unit">tokens</span>
+            </div>
+            <div class="subtext">写进 <span class="mono">/v1/models</span> 的 max_output_tokens，也作为 magpie 里该模型的最大输出。</div>
+          </div>
+        </div>
+
         <div class="setting-row">
           <label class="setting-label" for="baseUrlInput">Base URL</label>
           <div class="setting-control">
@@ -1316,6 +1362,7 @@
       <div class="inline">
         <button type="button" class="link-btn" id="codexSetupBtn">追加模型到 Codex</button>
         <button type="button" class="link-btn" id="codexTakeoverBtn">接管桌面端</button>
+        <button type="button" class="link-btn" id="codexDoctorBtn">接入自检</button>
         <button type="button" class="link-btn" id="codexRestoreBtn">恢复原配置</button>
         <button type="button" class="link-btn" id="copyConfigBtn">复制 JSON</button>
         <button type="button" class="link-btn" id="resetBtn">还原</button>
@@ -1593,6 +1640,9 @@
     $("idInput").value = appState.id
     $("idHint").textContent = appState.id
     $("baseUrlInput").value = appState.baseUrl
+    const lim = appState.limits || {}
+    $("ctxLimitInput").value = Number(lim.context) > 0 ? String(lim.context) : ""
+    $("outLimitInput").value = Number(lim.maxOutput) > 0 ? String(lim.maxOutput) : ""
 
     for (const btn of $("protoSeg").querySelectorAll("button[data-proto]")) {
       const on = btn.dataset.proto === appState.protocol
@@ -1833,7 +1883,22 @@
         badge = `<span class="chip-lat">${m.usageCount || 0} 次</span>`
       }
 
-      chip.innerHTML = `<span class="chip-check">${SVG_CHECK}</span><span>${escapeHtml(shortModelLabel(m))}</span>${badge}`
+      chip.innerHTML = `<span class="chip-check">${SVG_CHECK}</span><span>${escapeHtml(shortModelLabel(m))}</span>${badge}<span class="chip-test" role="button" tabindex="0" title="单独测试这个模型能不能用">测</span>`
+      const testBtn = chip.querySelector(".chip-test")
+      const stop = (ev) => {
+        ev.stopPropagation()
+        ev.preventDefault()
+      }
+      testBtn.addEventListener("click", (ev) => {
+        stop(ev)
+        testOneModel(m, testBtn)
+      })
+      testBtn.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          stop(ev)
+          testOneModel(m, testBtn)
+        }
+      })
       chip.addEventListener("click", () => {
         m.selected = !m.selected
         renderModels()
@@ -1847,6 +1912,30 @@
       empty.className = "empty-state"
       empty.textContent = modelFilter === "usage" ? "暂无调用记录" : "当前筛选下没有模型"
       grid.appendChild(empty)
+    }
+  }
+
+  async function testOneModel(m, btn) {
+    if (btn) {
+      btn.textContent = "…"
+      btn.classList.add("busy")
+    }
+    try {
+      const r = await api("/api/ui/detect-protocol", {
+        method: "POST",
+        body: JSON.stringify({
+          model: m.id,
+          effort: "low",
+          serviceTier: appState?.defaultServiceTier || "default",
+        }),
+      })
+      appState = r.state
+      toast(`${shortModelLabel(m)} 可用 · ${(r.latencyMs / 1000).toFixed(1)}s`)
+    } catch (err) {
+      if (err?.data?.state) appState = err.data.state
+      toast(`${shortModelLabel(m)} 不可用：${err.message}`)
+    } finally {
+      renderModels()
     }
   }
 
@@ -1873,6 +1962,10 @@
       defaultServiceTier: appState.defaultServiceTier || "",
       baseUrl: $("baseUrlInput").value.trim(),
       selectedModelIds: (appState.models || []).filter((m) => m.selected).map((m) => m.id),
+      limits: {
+        context: Math.max(0, Number($("ctxLimitInput").value.trim()) || 0),
+        maxOutput: Math.max(0, Number($("outLimitInput").value.trim()) || 0),
+      },
     }
     const r = await api("/api/ui/state", { method: "POST", body: JSON.stringify(payload) })
     appState = r.state
@@ -2165,6 +2258,23 @@
   $("codexTakeoverBtn").addEventListener("click", () => {
     if (confirm("接管会把默认 provider 改成 Codex Atomic，原来的 magpie 等配置会失效（可点「恢复原配置」还原）。继续？")) {
       runCodexSetup(true)
+    }
+  })
+  $("codexDoctorBtn").addEventListener("click", async () => {
+    try {
+      const r = await api("/api/ui/codex/doctor", { method: "POST", body: "{}" })
+      const text = (r.checks || [])
+        .map((c) => `${c.ok ? "✓" : "✗"} ${c.label}\n    ${c.detail}`)
+        .join("\n\n")
+      await openInputModal({
+        title: r.ok ? "接入自检：全部通过" : "接入自检：有问题",
+        desc: r.ok ? "桌面端可以直接用这些模型了" : "按下面的 ✗ 逐条修，改完重启桌面端",
+        value: text || r.report || "",
+        multiline: true,
+        wide: true,
+      })
+    } catch (err) {
+      toast(`自检失败：${err.message}`)
     }
   })
   $("codexRestoreBtn").addEventListener("click", async () => {

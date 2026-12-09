@@ -197,6 +197,17 @@ impl StateStore {
         if let Some(v) = obj.get("requireCallerKey").and_then(|v| v.as_bool()) {
             s["requireCallerKey"] = json!(v);
         }
+        // Advertising overrides for context window / max output. 0 keeps the
+        // per-model value that came from the upstream catalog.
+        if let Some(v) = obj.get("limits").and_then(|v| v.as_object()) {
+            let num = |key: &str| -> i64 {
+                v.get(key)
+                    .and_then(|x| x.as_i64().or_else(|| x.as_f64().map(|f| f as i64)))
+                    .unwrap_or(0)
+                    .clamp(0, 10_000_000)
+            };
+            s["limits"] = json!({ "context": num("context"), "maxOutput": num("maxOutput") });
+        }
         if let Some(ids) = obj.get("selectedModelIds").and_then(|v| v.as_array()) {
             let wanted: Vec<String> = ids
                 .iter()
@@ -575,6 +586,11 @@ impl StateStore {
         let tier = util::get_string(s, "defaultServiceTier");
         let tier = config::normalize_service_tier(Some(&tier), None).unwrap_or_default();
 
+        let limits = json!({
+            "context": s.get("limits").and_then(|x| x.get("context")).and_then(|v| v.as_i64()).unwrap_or(0),
+            "maxOutput": s.get("limits").and_then(|x| x.get("maxOutput")).and_then(|v| v.as_i64()).unwrap_or(0),
+        });
+
         json!({
             "enabled": s.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
             "name": util::get_string(s, "name"),
@@ -591,6 +607,7 @@ impl StateStore {
             "requireCallerKey": s.get("requireCallerKey").and_then(|v| v.as_bool()).unwrap_or(false),
             "accounts": accounts,
             "models": s.get("models").cloned().unwrap_or(json!([])),
+            "limits": limits,
             "usageHistory": history,
         })
     }

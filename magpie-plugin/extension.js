@@ -73,13 +73,21 @@ function resolveModels(state, baseUrl) {
   const selected = models.filter((m) => m && m.selected !== false && typeof m.id === "string");
   const usable = (selected.length ? selected : models).filter((m) => m && typeof m.id === "string");
   const source = usable.length ? usable : FALLBACK_MODELS;
+  // Limits can be overridden globally (state.limits / env) instead of per model;
+  // the gateway applies the same precedence to what it publishes on /v1/models.
+  const envNum = (name) => {
+    const n = Number(process.env[name] || 0);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+  const ctxOverride = envNum("CODEX_ATOMIC_CONTEXT") || (Number(state?.limits?.context) > 0 ? Number(state.limits.context) : 0);
+  const outOverride = envNum("CODEX_ATOMIC_MAX_OUTPUT") || (Number(state?.limits?.maxOutput) > 0 ? Number(state.limits.maxOutput) : 0);
   return source.map((m) => ({
     id: m.id,
     name: m.displayName || m.name || m.id,
     reasoning: Array.isArray(m.efforts) ? m.efforts.length > 0 : true,
     input: m.image === false ? ["text"] : ["text", "image"],
-    contextWindow: Number(m.context) > 0 ? Number(m.context) : 272000,
-    maxTokens: Number(m.output) > 0 ? Number(m.output) : 128000,
+    contextWindow: ctxOverride || (Number(m.context) > 0 ? Number(m.context) : 272000),
+    maxTokens: outOverride || (Number(m.output) > 0 ? Number(m.output) : 128000),
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     baseUrl,
     // magpie renders a model's npm/url/apiId from this: the model itself must

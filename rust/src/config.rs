@@ -181,8 +181,31 @@ pub fn normalize_service_tier(raw: Option<&str>, fallback: Option<&str>) -> Opti
     }
 }
 
-pub fn strip_provider_prefix(model_id: &str) -> String {
-    let mut m = model_id.trim();
+/// What the gateway advertises as context window / max output. Precedence:
+/// env var (`CODEX_ATOMIC_CONTEXT` / `CODEX_ATOMIC_MAX_OUTPUT`) > state
+/// `limits.{context,maxOutput}` > the per-model catalog value > fallback.
+///
+/// This only changes the number handed to clients (and what the console and
+/// the magpie plugin publish) — the hard ceiling still belongs to the upstream
+/// account, so raising it past the real window just moves the failure there.
+pub fn effective_limit(env_key: &str, state_value: i64, declared: i64, fallback: i64) -> i64 {
+    if let Ok(raw) = std::env::var(env_key) {
+        if let Ok(n) = raw.trim().parse::<i64>() {
+            if n > 0 {
+                return n;
+            }
+        }
+    }
+    if state_value > 0 {
+        return state_value;
+    }
+    if declared > 0 {
+        return declared;
+    }
+    fallback
+}
+
+pub fn strip_provider_prefix(model_id: &str) -> String {    let mut m = model_id.trim();
     let lower = m.to_lowercase();
     if lower.starts_with(&format!("{PROVIDER_ID}/")) {
         m = &m[PROVIDER_ID.len() + 1..];

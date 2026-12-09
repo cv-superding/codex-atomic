@@ -450,10 +450,10 @@ async fn handle_inner(state: Shared, req: Request<Body>) -> Response {
             let mut store = state.store.lock().unwrap();
             store.sync_models(&live);
         }
-        let models = {
+        let (models, limits) = {
             let store = state.store.lock().unwrap();
-            let all = store
-                .get()
+            let raw = store.get();
+            let all = raw
                 .get("models")
                 .and_then(|v| v.as_array())
                 .cloned()
@@ -463,17 +463,32 @@ async fn handle_inner(state: Shared, req: Request<Body>) -> Response {
                 .filter(|m| m.get("selected").and_then(|v| v.as_bool()).unwrap_or(false))
                 .cloned()
                 .collect();
-            if !selected.is_empty() {
+            let models = if !selected.is_empty() {
                 selected
             } else if !all.is_empty() {
                 all
             } else {
                 config::default_models().iter().map(|m| m.to_json(true)).collect()
-            }
+            };
+            let limits = (
+                config::effective_limit(
+                    "CODEX_ATOMIC_CONTEXT",
+                    raw.get("limits").and_then(|l| l.get("context")).and_then(|v| v.as_i64()).unwrap_or(0),
+                    0,
+                    0,
+                ),
+                config::effective_limit(
+                    "CODEX_ATOMIC_MAX_OUTPUT",
+                    raw.get("limits").and_then(|l| l.get("maxOutput")).and_then(|v| v.as_i64()).unwrap_or(0),
+                    0,
+                    0,
+                ),
+            );
+            (models, limits)
         };
         return json_response(
             StatusCode::OK,
-            sse::build_models_list_response(&models),
+            sse::build_models_list_response(&models, limits),
             &origin,
         );
     }
@@ -741,6 +756,10 @@ async fn handle_ui(
             payload["warning"] = json!(w);
         }
         return json_response(StatusCode::OK, payload, origin);
+    }
+
+    if method == "POST" && path == "/api/ui/codex/doctor" {
+        return json_response(StatusCode::OK, codex_doctor(state), origin);
     }
 
     if method == "POST" && path == "/api/ui/codex/setup" {
@@ -1135,6 +1154,19 @@ fn urldecode(s: &str) -> String {
 
 // ---------------------------------------------------------------- codex wiring
 
+/// Replace (or append) one marker-delimited block in a TOML file so repeated
+/// setup runs stay idempotent and never duplicate tables.
+fn upsert_block(text: &str, start_marker: &str, end_marker: &str, block: &str) -> String {
+    if let Some(start) = text.find(start_marker) {
+        if let Some(rel) = text[start..].find(end_marker) {
+            let end = start + rel + end_marker.len();
+            return format!("{}{}{}", &text[..start], block, &text[end..]);
+        }
+        return format!("{}{}", &text[..start], block);
+    }
+    format!("{}\n\n{block}\n", text.trim_end())
+}
+
 fn set_top_key(text: &str, key: &str, value: &str) -> String {
     let quoted = serde_json::to_string(value).unwrap_or_else(|_| format!("\"{value}\""));
     let mut out: Vec<String> = Vec::new();
@@ -1179,8 +1211,7 @@ fn find_catalog_path(cfg: &str) -> String {
     String::new()
 }
 
-fn entry_builder(template: Option<&Value>, label: &str, slug_id: &str, idx: usize) -> Value {
-    let mut base = match template {
+fn entry_builder(template: Option<&Value>, label: &str, slug_id: &str, idx: usize) -> Value {    let mut base = match template {
         Some(t) if t.is_object() => t.clone(),
         _ => json!({
             "default_reasoning_level": "high",
@@ -1215,7 +1246,180 @@ fn entry_builder(template: Option<&Value>, label: &str, slug_id: &str, idx: usiz
     base["description"] = json!(format!("{label} via Codex Atomic local gateway"));
     base["priority"] = json!(900 + idx);
     base["auto_review_model_override"] = json!(format!("codex-atomic/{slug_id}"));
+    // A template copied from another provider may be missing fields the desktop
+    // requires to consider a catalog model usable; fill them unconditionally.
+    let defaults = json!({
+        "shell_type": "unified_exec",
+        "visibility": "list",
+        "supported_in_api": true,
+        "support_verbosity": false,
+        "default_verbosity": Value::Null,
+        "apply_patch_tool_type": "freeform",
+        "truncation_policy": { "mode": "tokens", "limit": 10000 },
+        "experimental_supported_tools": [],
+        "input_modalities": ["text", "image"],
+        "context_window": 1050000,
+        "effective_context_window_percent": 95,
+        "auto_compact_token_limit": 800000,
+        "service_tiers": [],
+        "supports_search_tool": true,
+        "supports_parallel_tool_calls": true,
+        "supports_reasoning_summaries": true,
+        "multi_agent_version": "v2",
+    });
+    if let (Some(obj), Some(def)) = (base.as_object_mut(), defaults.as_object()) {
+        for (k, v) in def {
+            match obj.get(k) {
+                Some(existing) if !existing.is_null() => {}
+                _ => {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
     base
+}
+
+fn top_value(text: &str, key: &str) -> String {
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            break;
+        }
+        if let Some(rest) = t.strip_prefix(key) {
+            if let Some(v) = rest.trim_start().strip_prefix('=') {
+                return v.trim().trim_matches('"').trim().to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+/// Why "此模型不可用" happens: the catalog can list `codex-atomic/<model>` while
+/// `model_provider` still points somewhere else, or the provider table is
+/// missing/mis-pointed. This reports each piece instead of guessing.
+fn codex_doctor(state: &Shared) -> Value {
+    let home = config::codex_home();
+    let cfg_path = home.join("config.toml");
+    let cfg = std::fs::read_to_string(&cfg_path).unwrap_or_default();
+    let mut checks: Vec<Value> = vec![];
+    let mut push = |id: &str, ok: bool, label: &str, detail: String| {
+        checks.push(json!({ "id": id, "ok": ok, "label": label, "detail": detail }));
+    };
+
+    if cfg.is_empty() {
+        push("config", false, "config.toml", format!("没读到 {}", cfg_path.display()));
+        return json!({ "ok": false, "checks": checks, "report": report_of(&checks) });
+    }
+    push("config", true, "config.toml", cfg_path.display().to_string());
+
+    let provider = top_value(&cfg, "model_provider");
+    let model = top_value(&cfg, "model");
+    let catalog = top_value(&cfg, "model_catalog_json");
+
+    let provider_ours = provider == "codex-atomic";
+    push(
+        "provider",
+        provider_ours,
+        "默认 provider",
+        if provider_ours {
+            format!("model_provider = codex-atomic，桌面端直接走本地网关")
+        } else if provider.is_empty() {
+            "model_provider 未设置：桌面端不知道该把请求发给谁".into()
+        } else {
+            format!(
+                "model_provider = {provider}：目录里的 codex-atomic/* 会被转发给 {provider}，需要 magpie 插件在其中注册 codex-atomic，否则就是「此模型不可用」"
+            )
+        },
+    );
+
+    let table_ok = cfg.contains("[model_providers.codex-atomic]");
+    let base_ok = cfg
+        .contains(&format!("127.0.0.1:{}", state.port))
+        && cfg.contains("[model_providers.codex-atomic]");
+    push(
+        "table",
+        table_ok && base_ok,
+        "[model_providers.codex-atomic]",
+        if table_ok {
+            if base_ok {
+                format!("已声明，端口与当前网关一致（{}）", state.port)
+            } else {
+                format!("已声明，但 base_url 不是 127.0.0.1:{}（端口变了要重跑一次接入）", state.port)
+            }
+        } else {
+            "缺少这个表：桌面端无法把 codex-atomic/* 解析成 provider".into()
+        },
+    );
+
+    let catalog_path = if catalog.is_empty() {
+        PathBuf::new()
+    } else {
+        let p = PathBuf::from(&catalog);
+        if p.is_absolute() { p } else { home.join(p) }
+    };
+    let mut entries = 0usize;
+    let mut with_ctx = 0usize;
+    if !catalog_path.as_os_str().is_empty() && catalog_path.exists() {
+        if let Ok(txt) = std::fs::read_to_string(&catalog_path) {
+            if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                if let Some(arr) = v.get("models").and_then(|x| x.as_array()) {
+                    for m in arr {
+                        if util::get_string(m, "slug").starts_with("codex-atomic/") {
+                            entries += 1;
+                            if m.get("context_window").and_then(|x| x.as_i64()).unwrap_or(0) > 0 {
+                                with_ctx += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    push(
+        "catalog",
+        entries > 0 && with_ctx == entries,
+        "模型目录",
+        if entries == 0 {
+            format!("{} 里没有 codex-atomic/* 条目（点「追加模型到 Codex」）", catalog_path.display())
+        } else if with_ctx < entries {
+            format!("{entries} 个条目里有 {} 个缺 context_window（旧版本写的，重跑一次接入即可修复）", entries - with_ctx)
+        } else {
+            format!("{entries} 个条目，都带 context_window")
+        },
+    );
+
+    let using_ours = model.starts_with("codex-atomic/");
+    push(
+        "model",
+        using_ours || provider_ours,
+        "默认模型",
+        if using_ours {
+            format!("{model}")
+        } else if model.is_empty() {
+            "未设置（桌面端会自己选）".into()
+        } else {
+            format!("{model}（不是 codex-atomic/*，想默认用它就点「接管桌面端」）")
+        },
+    );
+
+    let ok = checks
+        .iter()
+        .all(|c| c.get("ok").and_then(|v| v.as_bool()).unwrap_or(false));
+    json!({ "ok": ok, "checks": checks, "report": report_of(&checks), "provider": provider, "model": model })
+}
+
+fn report_of(checks: &[Value]) -> String {
+    let mut out = String::new();
+    for c in checks {
+        let mark = if c.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) { "✓" } else { "✗" };
+        out.push_str(&format!(
+            "{mark} {}\n    {}\n",
+            util::get_string(c, "label"),
+            util::get_string(c, "detail")
+        ));
+    }
+    out
 }
 
 fn setup_codex(state: &Shared, body: &Value) -> Value {
@@ -1388,13 +1592,25 @@ fn setup_codex(state: &Shared, body: &Value) -> Value {
         }
     }
 
-    // 3) Optional takeover of the default provider.
+    // 3) Provider table. This is NOT optional: catalog entries are addressed as
+    // `codex-atomic/<model>`, and the desktop resolves that prefix against
+    // `[model_providers.codex-atomic]`. Without the table every Atomic model
+    // renders as "此模型不可用" and the request never leaves the app.
+    let marker_start = "# >>> codex-atomic managed start >>>";
+    let marker_end = "# <<< codex-atomic managed end <<<";
+    let provider_block = format!(
+        "{marker_start}\n[model_providers.codex-atomic]\nname = \"Codex Atomic\"\nbase_url = \"{base_url}\"\nwire_api = \"responses\"\nrequires_openai_auth = true\nexperimental_bearer_token = \"{key}\"\n{marker_end}"
+    );
+    let config_backup = PathBuf::from(format!("{}.bak-codex-atomic", config_path.display()));
+    if !config_backup.exists() {
+        let _ = std::fs::write(&config_backup, cfg.clone());
+    }
+    let before = cfg.clone();
+    cfg = upsert_block(&cfg, marker_start, marker_end, &provider_block);
+
+    // 4) Optional takeover of the default provider.
     let mut took_over = false;
     if takeover {
-        let config_backup = PathBuf::from(format!("{}.bak-codex-atomic", config_path.display()));
-        if !config_backup.exists() {
-            let _ = std::fs::write(&config_backup, cfg.clone());
-        }
         let catalog_name = target_catalog
             .as_ref()
             .and_then(|p| p.file_name())
@@ -1403,24 +1619,10 @@ fn setup_codex(state: &Shared, body: &Value) -> Value {
         cfg = set_top_key(&cfg, "model", &format!("codex-atomic/{model}"));
         cfg = set_top_key(&cfg, "model_provider", "codex-atomic");
         cfg = set_top_key(&cfg, "model_catalog_json", &catalog_name);
-
-        let marker_start = "# >>> codex-atomic managed start >>>";
-        let marker_end = "# <<< codex-atomic managed end <<<";
-        let provider_block = format!(
-            "{marker_start}\n[model_providers.codex-atomic]\nname = \"Codex Atomic\"\nbase_url = \"{base_url}\"\nwire_api = \"responses\"\nrequires_openai_auth = true\nexperimental_bearer_token = \"{key}\"\n{marker_end}"
-        );
-        if let Some(start) = cfg.find(marker_start) {
-            if let Some(end_rel) = cfg[start..].find(marker_end) {
-                let end = start + end_rel + marker_end.len();
-                cfg = format!("{}{}{}", &cfg[..start], provider_block, &cfg[end..]);
-            } else {
-                cfg = format!("{}{}", &cfg[..start], provider_block);
-            }
-        } else {
-            cfg = format!("{}\n\n{provider_block}\n", cfg.trim_end());
-        }
-        let _ = std::fs::write(&config_path, cfg.clone());
         took_over = true;
+    }
+    if cfg != before || took_over {
+        let _ = std::fs::write(&config_path, cfg.clone());
     }
 
     {

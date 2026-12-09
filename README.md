@@ -68,9 +68,18 @@ ANTHROPIC_AUTH_TOKEN=cae_xxxxxxxx
 
 鉴权：`Authorization: Bearer <caller key>` 或 `X-Api-Key`。也可以打开 `requireCallerKey`，只放行 state 里的 key 和 Codex 桌面端自带的 OAuth JWT。
 
-## 一键接入 Codex CLI
+## 接入 Codex 桌面端 / CLI
 
-控制台里的「接入 Codex」会往 `~/.codex/config.toml` 的 `model_catalog_json` 目录里追加 8 个 `codex-atomic/*` 条目（原目录自动备份成 `.bak-codex-atomic`，原有模型保留），并写出 `atomic.config.toml`。随时可以还原。
+有两个按钮，差别很大：
+
+- **接管桌面端**：把 `model_provider` 改成 `codex-atomic`，桌面端所有请求直接打到本机网关。**没有装 magpie 的机器只有这条能通**，改之前自动备份成 `config.toml.bak-codex-atomic`，随时「恢复原配置」。
+- **追加模型到 Codex**：只在现有 `model_catalog_json` 里追加 `codex-atomic/*` 条目，不动默认 provider。这时模型列表里能看到带 `(Atomic)` 的条目，但请求会被转发给**当前** provider——如果那个 provider 不是 `codex-atomic`（比如 magpie），就得靠 magpie 插件在中间路由，否则桌面上会显示「此模型不可用」。
+
+两种方式都会确保 `~/.codex/config.toml` 里有 `[model_providers.codex-atomic]` 表（旧版本只在接管时写，所以追加模式下模型一律不可用——已修）。
+
+**接入自检**：控制台底部「接入自检」会逐条检查 config.toml、默认 provider、provider 表与端口、目录条目（是否带 `context_window`）、默认模型，缺哪块就直接说哪块。
+
+**模型能不能用**：模型列表每个 chip 右边有个「测」，点一下就走一次真实请求（`Reply with exactly: OK`），通过显示耗时、失败显示「失败」并把错误挂在 tooltip 上；「逐个检测已选模型」会把这个过程对全部已选模型跑一遍。
 
 ## 编译
 

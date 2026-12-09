@@ -1167,7 +1167,8 @@ pub fn sse_body(
     Body::from_stream(tokio_stream::wrappers::UnboundedReceiverStream::new(rx))
 }
 
-pub fn build_models_list_response(models: &[Value]) -> Value {
+pub fn build_models_list_response(models: &[Value], limits: (i64, i64)) -> Value {
+    let (ctx_limit, out_limit) = limits;
     let now = util::now_unix();
     let data: Vec<Value> = models
         .iter()
@@ -1188,6 +1189,10 @@ pub fn build_models_list_response(models: &[Value]) -> Value {
                     n
                 }
             };
+            let declared_ctx = m.get("context").and_then(|v| v.as_i64()).unwrap_or(0);
+            let declared_out = m.get("output").and_then(|v| v.as_i64()).unwrap_or(0);
+            let effective_ctx = if ctx_limit > 0 { ctx_limit } else if declared_ctx > 0 { declared_ctx } else { 272_000 };
+            let effective_out = if out_limit > 0 { out_limit } else if declared_out > 0 { declared_out } else { 128_000 };
             json!({
                 "id": id,
                 "object": "model",
@@ -1195,8 +1200,8 @@ pub fn build_models_list_response(models: &[Value]) -> Value {
                 "owned_by": crate::config::PROVIDER_ID,
                 "display_name": display,
                 "name": display,
-                "context_length": m.get("context").cloned().unwrap_or(json!(272_000)),
-                "max_output_tokens": m.get("output").cloned().unwrap_or(json!(128_000)),
+                "context_length": effective_ctx,
+                "max_output_tokens": effective_out,
                 "supported_reasoning_efforts": m.get("efforts").cloned().unwrap_or(json!(crate::config::VALID_EFFORTS)),
                 "supported_service_tiers": m.get("serviceTiers").cloned().unwrap_or(json!(["fast"])),
             })

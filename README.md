@@ -70,7 +70,11 @@ go build -ldflags="-H windowsgui -s -w" -o "Codex Atomic.exe" .
    - 顶部：账号状态、额度进度条（5h / 7d）
    - 中间：协议开关、速度档位、Base URL、模型列表
    - 底部：**「一键配置到 Codex」** 按钮
-4. 点 **「一键配置到 Codex」** → 自动生成 `~/.codex/atomic.config.toml`。
+4. 点 **「一键配置到 Codex」** → 同时写入：
+   - `~/.codex/atomic.config.toml`（CLI 专用 profile）
+   - `~/.codex/config.toml`（**桌面端/默认配置**，自动备份为 `.bak-codex-atomic`）
+   - `~/.codex/codex-atomic-models.json`（模型目录，桌面端靠它显示模型）
+6. **重启 ChatGPT 桌面端 / Codex**，模型下拉框里就能看到 `GPT-6-Luna (Atomic)` 等条目。
 5. 之后在任意终端：
 
 ```bash

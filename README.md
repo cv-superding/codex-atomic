@@ -77,7 +77,25 @@ ANTHROPIC_AUTH_TOKEN=cae_xxxxxxxx
 
 两种方式都会确保 `~/.codex/config.toml` 里有 `[model_providers.codex-atomic]` 表（旧版本只在接管时写，所以追加模式下模型一律不可用——已修）。
 
-**接入自检**：控制台底部「接入自检」会逐条检查 config.toml、默认 provider、provider 表与端口、目录条目（是否带 `context_window`）、默认模型，缺哪块就直接说哪块。
+### 桌面端为什么会说「此模型不可用」
+
+Codex 核心先做模型解析，认不出就把请求里的模型换成 provider 的默认模型，日志里是：
+
+```
+replaced unavailable requested model with provider default model_provider=... fallback_model=...
+```
+
+换完的模型网关根本没有，于是「此模型不可用」+ `request timed out`。让自定义模型 ID 被认出来，需要四个开关同时成立（2.0.6 起两模式自动写全）：
+
+| 写入内容 | 作用 |
+| --- | --- |
+| `[model_providers.codex-atomic]` | 让 `codex-atomic/*` 有地方解析 |
+| `[model_providers.codex-atomic.models]` | 静态模型表，不联网也认识这些 ID |
+| `model_catalog_url = http://127.0.0.1:<port>/v1/models` | 实时从网关取模型清单 |
+| `features.api_key_model_discovery = true` | 打开上面那条发现逻辑（合并写入，不动你已有的 features） |
+| `requires_openai_auth = false` | 不借用 ChatGPT 登录；没登录的机器否则会卡在发请求之前 |
+
+**接入自检**：控制台底部「接入自检」逐条检查这八项（config、默认 provider、provider 表与端口、目录条目、默认模型、不借用登录、模型发现、静态模型表），✗ 的那条就是原因，并可直接从报告里一键重写接入段。
 
 **模型能不能用**：模型列表每个 chip 右边有个「测」，点一下就走一次真实请求（`Reply with exactly: OK`），通过显示耗时、失败显示「失败」并把错误挂在 tooltip 上；「逐个检测已选模型」会把这个过程对全部已选模型跑一遍。
 

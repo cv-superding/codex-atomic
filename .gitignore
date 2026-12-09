@@ -1,0 +1,28 @@
+# Build artifacts
+*.exe
+*.dll
+*.log
+build/
+dist/
+*.spec
+.bun-build/
+*.bun-build
+
+# Local state / credentials
+codex-atomic-state.json
+*.config.toml
+auth.json
+*_debug*
+_debug_icon.png
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Go
+*.test
+
+# OS
+.DS_Store
+Thumbs.db

@@ -53,9 +53,12 @@ function resolvePort(state) {
 }
 
 function resolveBaseUrl(state) {
-  if (process.env.CODEX_ATOMIC_BASE_URL) return process.env.CODEX_ATOMIC_BASE_URL.replace(/\/+$/, "");
-  const base = typeof state?.baseUrl === "string" ? state.baseUrl.trim() : "";
-  if (base) return base.replace(/\/+$/, "");
+  const raw =
+    process.env.CODEX_ATOMIC_BASE_URL || (typeof state?.baseUrl === "string" ? state.baseUrl.trim() : "");
+  if (raw) {
+    const trimmed = raw.replace(/\/+$/, "");
+    return /\/v1$/.test(trimmed) ? trimmed : `${trimmed}/v1`;
+  }
   return `http://127.0.0.1:${resolvePort(state)}/v1`;
 }
 
@@ -65,12 +68,12 @@ function resolveCallerKey(state) {
   return (active && typeof active.key === "string" && active.key) || "codex-atomic-local";
 }
 
-function resolveModels(state) {
+function resolveModels(state, baseUrl) {
   const models = Array.isArray(state?.models) ? state.models : [];
   const selected = models.filter((m) => m && m.selected !== false && typeof m.id === "string");
   const usable = (selected.length ? selected : models).filter((m) => m && typeof m.id === "string");
-  if (!usable.length) return FALLBACK_MODELS;
-  return usable.map((m) => ({
+  const source = usable.length ? usable : FALLBACK_MODELS;
+  return source.map((m) => ({
     id: m.id,
     name: m.displayName || m.name || m.id,
     reasoning: Array.isArray(m.efforts) ? m.efforts.length > 0 : true,
@@ -78,6 +81,10 @@ function resolveModels(state) {
     contextWindow: Number(m.context) > 0 ? Number(m.context) : 272000,
     maxTokens: Number(m.output) > 0 ? Number(m.output) : 128000,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    baseUrl,
+    // magpie renders a model's npm/url/apiId from this: the model itself must
+    // point at the local gateway, not at the SDK's default host.
+    api: { id: m.id, url: baseUrl, npm: "@ai-sdk/anthropic" },
   }));
 }
 
@@ -119,7 +126,7 @@ export default function codexAtomic(pi) {
   const state = readState();
   const baseUrl = resolveBaseUrl(state);
   const apiKey = resolveCallerKey(state);
-  const models = resolveModels(state);
+  const models = resolveModels(state, baseUrl);
 
   // Fire-and-forget: bring the gateway up so the first chat isn't a cold miss.
   void ensureGateway(baseUrl);
@@ -127,7 +134,9 @@ export default function codexAtomic(pi) {
   pi.registerProvider(PROVIDER_ID, {
     name: PROVIDER_NAME,
     baseUrl,
-    api: "openai-responses",
+    // magpie hands a pi provider its requests as Anthropic Messages, so the
+    // provider must be declared with pi-ai's anthropic-messages api.
+    api: "anthropic-messages",
     apiKey,
     models,
     // Headers the gateway understands for per-request overrides.
@@ -137,9 +146,9 @@ export default function codexAtomic(pi) {
   });
 
   if (typeof pi.registerCommand === "function") {
-    pi.registerCommand("codex-atomic:status", {
+    pi.registerCommand("codex-atomic-status", {
       description: "Show the Codex Atomic gateway URL, caller key and model count",
-      async run() {
+      async handler() {
         const ok = await healthy(baseUrl);
         return [
           `gateway: ${baseUrl}`,

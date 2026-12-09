@@ -100,6 +100,78 @@ fn can_bind(host: &str, port: u16) -> bool {
     StdTcpListener::bind((host, port)).is_ok()
 }
 
+/// A stale gateway from an earlier run keeps the default port, the new instance
+/// slides to port+1, and the desktop keeps talking to the *old* one — console
+/// tests pass while every desktop turn times out. Reclaim the port instead:
+/// only ever kill a process that is verifiably another codex-atomic.
+fn reclaim_stale_port(host: &str, port: u16) -> bool {
+    use std::io::{Read, Write};
+    // 1) Is the occupant actually a codex-atomic gateway?
+    let Ok(mut sock) = std::net::TcpStream::connect((host, port)) else {
+        return false;
+    };
+    let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(1500)));
+    let _ = sock.set_write_timeout(Some(std::time::Duration::from_millis(1500)));
+    let req = format!("GET /health HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
+    if sock.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = Vec::new();
+    let _ = sock.read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf);
+    if !text.contains("\"provider\":\"codex-atomic\"") {
+        return false;
+    }
+
+    // 2) Find the owning PID and verify the image name before killing.
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("netstat")
+            .args(["-ano", "-p", "TCP"])
+            .output();
+        let Ok(out) = out else { return false };
+        let listing = String::from_utf8_lossy(&out.stdout);
+        let needle = format!(":{port}");
+        let mut pids: Vec<String> = vec![];
+        for line in listing.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 5
+                && parts[0].eq_ignore_ascii_case("TCP")
+                && parts[1].ends_with(&needle)
+                && parts[3].eq_ignore_ascii_case("LISTENING")
+            {
+                pids.push(parts[4].to_string());
+            }
+        }
+        let mut killed = false;
+        for pid in pids {
+            let Ok(task) = std::process::Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+                .output()
+            else {
+                continue;
+            };
+            let name = String::from_utf8_lossy(&task.stdout).to_lowercase();
+            if !name.contains("codex-atomic") {
+                continue;
+            }
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &pid, "/F"])
+                .output();
+            eprintln!("[codex-atomic] reclaimed port {port} from stale instance (pid {pid})");
+            killed = true;
+        }
+        if killed {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+        }
+        killed
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 fn find_browser() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = vec![];
     for var in ["ProgramFiles(x86)", "ProgramFiles", "ProgramW6432"] {
@@ -174,6 +246,11 @@ async fn main() {
     let requested = args.port.unwrap_or_else(config::default_port);
 
     // Bind with a small fallback range so a stale instance doesn't block boot.
+    // First try to reclaim the requested port from an older codex-atomic: a
+    // silent port slide is what splits the console and the desktop apart.
+    if !can_bind(&host, requested) {
+        reclaim_stale_port(&host, requested);
+    }
     let mut chosen: Option<(u16, tokio::net::TcpListener)> = None;
     for candidate in requested..=requested.saturating_add(9) {
         if !can_bind(&host, candidate) {
@@ -190,6 +267,11 @@ async fn main() {
         );
         std::process::exit(1);
     };
+    if port != requested {
+        eprintln!(
+            "[codex-atomic] warning: {requested} 被其它程序占用，改用 {port}；桌面端若仍指向旧端口，请重新点「接管桌面端」"
+        );
+    }
 
     let state = server::new_state(port, host.clone(), args.state.clone());
     {

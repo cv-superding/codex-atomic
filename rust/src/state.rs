@@ -376,6 +376,25 @@ impl StateStore {
         self.save();
     }
 
+    pub fn record_error(&mut self, model_id: &str, message: &str) {
+        let entry = json!({
+            "at": util::now_iso(),
+            "model": model_id,
+            "message": message,
+        });
+        let arr = self
+            .state
+            .as_object_mut()
+            .unwrap()
+            .entry("recentErrors".to_string())
+            .or_insert_with(|| json!([]));
+        if let Some(list) = arr.as_array_mut() {
+            list.insert(0, entry);
+            list.truncate(20);
+        }
+        self.save();
+    }
+
     pub fn record_usage(&mut self, model_id: &str, usage: Option<&Value>) {
         if let Some(m) = self
             .state
@@ -609,6 +628,7 @@ impl StateStore {
             "models": s.get("models").cloned().unwrap_or(json!([])),
             "limits": limits,
             "usageHistory": history,
+            "recentErrors": s.get("recentErrors").cloned().unwrap_or(json!([])),
         })
     }
 }

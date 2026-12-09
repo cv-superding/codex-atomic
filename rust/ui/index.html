@@ -1363,6 +1363,7 @@
         <button type="button" class="link-btn" id="codexSetupBtn">追加模型到 Codex</button>
         <button type="button" class="link-btn" id="codexTakeoverBtn">接管桌面端</button>
         <button type="button" class="link-btn" id="codexDoctorBtn">接入自检</button>
+        <button type="button" class="link-btn" id="recentErrorsBtn">最近错误</button>
         <button type="button" class="link-btn" id="codexRestoreBtn">恢复原配置</button>
         <button type="button" class="link-btn" id="copyConfigBtn">复制 JSON</button>
         <button type="button" class="link-btn" id="resetBtn">还原</button>
@@ -2283,6 +2284,24 @@
       }
     } catch (err) {
       toast(`自检失败：${err.message}`)
+    }
+  })
+  $("recentErrorsBtn").addEventListener("click", async () => {
+    try {
+      await loadState()
+      const errs = appState?.recentErrors || []
+      const text = errs.length
+        ? errs.map((e) => `[${e.at}] ${e.model}\n    ${e.message}`).join("\n\n")
+        : "还没有记录到失败请求。桌面端报错后回到这里点「刷新」再看。"
+      await openInputModal({
+        title: `最近错误（${errs.length}）`,
+        desc: "这里显示上游拒绝请求的真实原因；桌面端只会显示笼统的「超时/不可用」",
+        value: text,
+        multiline: true,
+        wide: true,
+      })
+    } catch (err) {
+      toast(`读取失败：${err.message}`)
     }
   })
   $("codexRestoreBtn").addEventListener("click", async () => {

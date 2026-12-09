@@ -39,6 +39,15 @@ pub fn set_global(state: Shared) {
     let _ = GLOBAL.set(state);
 }
 
+/// Record an upstream/stream failure so the console can show the *real* reason
+/// instead of the desktop's generic "request timed out".
+pub fn record_stream_error(model: &str, message: &str) {
+    if let Some(state) = GLOBAL.get() {
+        let mut store = state.store.lock().unwrap();
+        store.record_error(model, message);
+    }
+}
+
 pub fn build_client() -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(20))
@@ -968,6 +977,7 @@ async fn handle_ui(
 
         if let Some(err) = collected.error.clone() {
             let mut store = state.store.lock().unwrap();
+            store.record_error(&model, &err);
             store.record_model_test(
                 &model,
                 json!({ "ok": false, "error": err, "latencyMs": total_ms }),

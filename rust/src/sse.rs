@@ -1138,9 +1138,40 @@ pub fn sse_body(
                 }
             }
         } else {
-            let msg = failed.unwrap_or_default();
+            let raw_msg = failed.unwrap_or_default();
+            // The desktop renders a bare `error` event as a dropped stream and
+            // retries into "request timed out", hiding the reason. Give it a
+            // proper terminal envelope carrying the upstream message instead.
+            let msg = if raw_msg.contains("not supported when using Codex with a ChatGPT account") {
+                format!(
+                    "{raw_msg}（当前上游账号的套餐不支持该模型：在控制台换成支持它的账号/手动 Token，或改用 GPT-6-Luna 等基础模型）"
+                )
+            } else {
+                raw_msg
+            };
+            crate::server::record_stream_error(&effective_model, &msg);
             match em.protocol {
                 Protocol::Responses => {
+                    let done = build_responses_object(ResponsesObjectArgs {
+                        id: &resp_id,
+                        created_at,
+                        model: &effective_model,
+                        effort: &parsed.effort,
+                        applied: applied.clone(),
+                        status: "failed",
+                        text: &text,
+                        reasoning_text: &reasoning,
+                        tool_calls: &tool_calls,
+                        msg_item_id: &msg_item_id,
+                        reasoning_item_id: &reasoning_item_id,
+                        usage: usage.as_ref(),
+                        error: Some(&msg),
+                    });
+                    let seq = em.next_seq();
+                    em.sse(
+                        Some("response.failed"),
+                        json!({ "type": "response.failed", "sequence_number": seq, "response": done }),
+                    );
                     em.sse(
                         Some("error"),
                         json!({ "type": "error", "message": msg, "code": "server_error" }),

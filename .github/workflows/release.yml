@@ -23,7 +23,7 @@ jobs:
         with:
           workspaces: rust -> target
 
-      - name: Build (GUI build: no console window, opens the app window)
+      - name: "Build (GUI subsystem: no console, opens the app window)"
         run: cargo build --release --locked --features gui
 
       - name: Stage

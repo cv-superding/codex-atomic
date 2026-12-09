@@ -23,7 +23,9 @@
 
 ### 方式一：直接下载 exe（推荐）
 
-去 [Releases](../../releases) 下载 `Codex Atomic.exe`，双击即可。
+**[⬇️ 下载 Codex.Atomic.exe](https://github.com/cv-superding/codex-atomic/releases/latest/download/Codex.Atomic.exe)**（约 113 MB，单文件，免安装）
+
+双击即弹出独立应用窗口。
 
 首次使用需要用 **Codex CLI 登录一次**（生成凭据）：
 

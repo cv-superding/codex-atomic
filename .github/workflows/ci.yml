@@ -1,0 +1,45 @@
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+      - name: cargo check
+        run: cargo check --locked --all-targets
+      - name: cargo build (release)
+        run: cargo build --release --locked
+      - name: Report binary size
+        shell: pwsh
+        run: |
+          $f = Get-Item target/release/codex-atomic.exe
+          "{0:N2} MB" -f ($f.Length / 1MB)
+
+  plugin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Syntax check
+        run: |
+          node --check magpie-plugin/extension.js
+          node -e "const p=require('./package.json');if(!p.pi?.extensions?.length)process.exit(1);console.log('pi extensions:',p.pi.extensions)"

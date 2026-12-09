@@ -10,7 +10,12 @@
 ## 安装
 
 ```bash
+# 方式一：直接从 GitHub 装（推荐）
+magpie plugin add github:cv-superding/codex-atomic
+
+# 方式二：本地路径（改代码时用）
 magpie plugin add /path/to/codex-atomic/magpie-plugin
+
 magpie plugin list            # 应该出现：codex-atomic (Codex Atomic, 2 models)
 ```
 

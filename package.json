@@ -1,0 +1,38 @@
+{
+  "name": "codex-atomic",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Codex Atomic — a 2 MB Rust gateway that turns Codex Cloud threads into OpenAI / Anthropic compatible APIs, and a magpie provider plugin.",
+  "type": "module",
+  "files": [
+    "magpie-plugin/extension.js",
+    "magpie-plugin/README.md",
+    "README.md"
+  ],
+  "keywords": [
+    "pi-package",
+    "magpie-plugin",
+    "codex",
+    "openai-compatible",
+    "anthropic",
+    "provider",
+    "rust"
+  ],
+  "pi": {
+    "extensions": [
+      "./magpie-plugin/extension.js"
+    ]
+  },
+  "magpie": {
+    "name": "Codex Atomic",
+    "summary": "把 Codex Cloud 的 GPT-6.x 模型接进 magpie（本地 2 MB Rust 网关）",
+    "homepage": "https://github.com/cv-superding/codex-atomic",
+    "categories": [
+      "provider"
+    ]
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT"
+}

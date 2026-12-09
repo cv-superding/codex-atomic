@@ -2455,7 +2455,7 @@ export function createDotGateway({
             `name = "Codex Atomic"`,
             `base_url = "${baseUrl}"`,
             `wire_api = "responses"`,
-            `requires_openai_auth = false`,
+            `requires_openai_auth = true`,
             `experimental_bearer_token = "${key}"`,
             ``,
           ].join("\n")
@@ -2541,7 +2541,7 @@ export function createDotGateway({
             `name = "Codex Atomic"`,
             `base_url = "${baseUrl}"`,
             `wire_api = "responses"`,
-            `requires_openai_auth = false`,
+            `requires_openai_auth = true`,
             `experimental_bearer_token = "${key}"`,
             markerEnd,
           ].join("\n")

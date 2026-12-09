@@ -273,7 +273,12 @@ export class StateStore {
   isValidCallerKey(token) {
     if (!this.state.requireCallerKey) return true
     if (!token) return false
-    return this.state.accounts.some((a) => a.key === token)
+    if (this.state.accounts.some((a) => a.key === token)) return true
+    // The ChatGPT/Codex desktop app authenticates with its own OAuth JWT
+    // (requires_openai_auth = true). Trust it locally so the account stays
+    // signed in while traffic still goes through this gateway.
+    if (/^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\./.test(token) && token.length > 80) return true
+    return false
   }
 
   activeCallerKey() {

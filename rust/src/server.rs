@@ -1193,6 +1193,67 @@ fn set_top_key(text: &str, key: &str, value: &str) -> String {
     joined
 }
 
+/// Insert (or replace) `key = value` inside `[table]`, creating the table when
+/// missing. Unlike `set_top_key` this keeps the key where TOML expects it, and
+/// never clobbers other keys already living in that table.
+fn set_table_key(text: &str, table: &str, key: &str, raw_value: &str) -> String {
+    let header = format!("[{table}]");
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut in_table = false;
+    let mut table_at: Option<usize> = None;
+    let mut replaced = false;
+
+    for line in &lines {
+        let trimmed = line.trim_start();
+        let is_header = trimmed.starts_with('[');
+        if is_header {
+            if in_table {
+                in_table = false;
+            }
+            if trimmed == header {
+                in_table = true;
+                if table_at.is_none() {
+                    table_at = Some(out.len());
+                }
+            }
+        }
+        if in_table && !is_header {
+            let t = trimmed.trim();
+            if t.starts_with(key) {
+                let after = &t[key.len()..];
+                if after.trim_start().starts_with('=') {
+                    out.push(format!("{key} = {raw_value}"));
+                    replaced = true;
+                    continue;
+                }
+            }
+        }
+        out.push((*line).to_string());
+    }
+
+    if !replaced {
+        match table_at {
+            Some(idx) => out.insert(idx + 1, format!("{key} = {raw_value}")),
+            None => {
+                let mut tail = String::new();
+                if !out.is_empty() && !out.last().map(|l| l.trim().is_empty()).unwrap_or(true) {
+                    tail.push('\n');
+                }
+                tail.push_str(&format!("{header}\n{key} = {raw_value}\n"));
+                let mut joined = out.join("\n");
+                joined.push_str(&tail);
+                return joined;
+            }
+        }
+    }
+    let mut joined = out.join("\n");
+    if !joined.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
+}
+
 fn find_catalog_path(cfg: &str) -> String {
     for line in cfg.lines() {
         let trimmed = line.trim_start();
@@ -1403,6 +1464,73 @@ fn codex_doctor(state: &Shared) -> Value {
         },
     );
 
+    // The three switches the Codex core needs before it will *use* a model id
+    // that is not one of its builtins. Missing any of them is the actual
+    // 「此模型不可用」/ request timed out path.
+    let no_auth = cfg
+        .lines()
+        .any(|l| l.trim() == "requires_openai_auth = false");
+    push(
+        "noauth",
+        no_auth,
+        "不借用 ChatGPT 登录",
+        if no_auth {
+            "requires_openai_auth = false：只用本地网关的密钥".into()
+        } else {
+            "requires_openai_auth 不是 false：没登录 ChatGPT 的机器会卡在这，请求发不出去".into()
+        },
+    );
+
+    let discovery = cfg
+        .lines()
+        .any(|l| l.trim() == "api_key_model_discovery = true");
+    push(
+        "discovery",
+        discovery,
+        "模型发现",
+        if discovery {
+            "features.api_key_model_discovery = true：桌面向 /v1/models 取模型清单".into()
+        } else {
+            "缺 features.api_key_model_discovery = true：桌面端不认识自定义模型 ID，会替换成内置默认模型".into()
+        },
+    );
+
+    let models_at = cfg.find("[model_providers.codex-atomic.models]");
+    let (model_count, model_has_default) = if let Some(at) = models_at {
+        let tail = &cfg[at..];
+        let end = tail[1..]
+            .find("\n[")
+            .map(|p| p + 1)
+            .unwrap_or(tail.len());
+        let body = &tail[..end];
+        let n = body
+            .lines()
+            .filter(|l| l.trim_start().starts_with('"'))
+            .count();
+        let bare = model.rsplit('/').next().unwrap_or(&model).to_string();
+        let has = !bare.is_empty()
+            && body
+                .lines()
+                .any(|l| l.trim_start().starts_with(&format!("\"{bare}\"")));
+        (n, has)
+    } else {
+        (0usize, false)
+    };
+    push(
+        "models",
+        model_count > 0 && model_has_default,
+        "静态模型表",
+        if models_at.is_none() {
+            "[model_providers.codex-atomic.models] 不存在：桌面端无从得知这些模型 ID".into()
+        } else if model_count == 0 {
+            "models 表是空的".into()
+        } else if !model_has_default {
+            format!("models 表有 {model_count} 条，但不含当前默认模型 {model}")
+        } else {
+            format!("{model_count} 条，含默认模型")
+        },
+    );
+
     let ok = checks
         .iter()
         .all(|c| c.get("ok").and_then(|v| v.as_bool()).unwrap_or(false));
@@ -1468,6 +1596,28 @@ fn setup_codex(state: &Shared, body: &Value) -> Value {
     let takeover = body.get("takeover").and_then(|v| v.as_bool()).unwrap_or(false);
     let port = state.port;
     let base_url = format!("http://127.0.0.1:{port}/v1");
+    let models_url = format!("http://127.0.0.1:{port}/v1/models");
+
+    // Every model id the client may ask for has to be *recognised* by the Codex
+    // core, otherwise it logs "replaced unavailable requested model with
+    // provider default" and fires the request at a model that does not exist —
+    // which is exactly the 「此模型不可用」 + request timed out the desktop shows.
+    // Two independent declarations, so neither a missing network discovery nor
+    // an older client can break it:
+    //   1. `[model_providers.codex-atomic.models]` — a static list, no I/O.
+    //   2. `model_catalog_url` + `features.api_key_model_discovery` — live list.
+    let listing: Vec<(String, String)> = if selected_models.is_empty() {
+        vec![(model.clone(), model.clone())]
+    } else {
+        selected_models.clone()
+    };
+    let mut models_table = String::new();
+    for (id, label) in &listing {
+        let name = if label.is_empty() { id.clone() } else { label.clone() };
+        models_table.push_str(&format!(
+            "\"{id}\" = {{ name = \"{name}\" }}\n"
+        ));
+    }
 
     let codex_home = config::codex_home();
     let _ = std::fs::create_dir_all(&codex_home);
@@ -1481,7 +1631,7 @@ fn setup_codex(state: &Shared, body: &Value) -> Value {
         }
     }
     let profile_block = format!(
-        "# Codex Atomic — generated by the standalone gateway\nmodel = \"{model}\"\nmodel_provider = \"codex-atomic\"\n\n[model_providers.codex-atomic]\nname = \"Codex Atomic\"\nbase_url = \"{base_url}\"\nwire_api = \"responses\"\nrequires_openai_auth = true\nexperimental_bearer_token = \"{key}\"\n"
+        "# Codex Atomic — generated by the standalone gateway\nmodel = \"{model}\"\nmodel_provider = \"codex-atomic\"\n\n[model_providers.codex-atomic]\nname = \"Codex Atomic\"\nbase_url = \"{base_url}\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nexperimental_bearer_token = \"{key}\"\nmodel_catalog_url = \"{models_url}\"\n\n[model_providers.codex-atomic.models]\n{models_table}\n[features]\napi_key_model_discovery = true\n"
     );
     let _ = std::fs::write(&profile_path, profile_block);
 
@@ -1599,7 +1749,7 @@ fn setup_codex(state: &Shared, body: &Value) -> Value {
     let marker_start = "# >>> codex-atomic managed start >>>";
     let marker_end = "# <<< codex-atomic managed end <<<";
     let provider_block = format!(
-        "{marker_start}\n[model_providers.codex-atomic]\nname = \"Codex Atomic\"\nbase_url = \"{base_url}\"\nwire_api = \"responses\"\nrequires_openai_auth = true\nexperimental_bearer_token = \"{key}\"\n{marker_end}"
+        "{marker_start}\n[model_providers.codex-atomic]\nname = \"Codex Atomic\"\n# local gateway; without this table every Atomic model renders as 「此模型不可用」\nbase_url = \"{base_url}\"\nwire_api = \"responses\"\n# false: never borrow the ChatGPT login (a machine that is not signed in would\n# otherwise stall before the request is even sent)\nrequires_openai_auth = false\nexperimental_bearer_token = \"{key}\"\nmodel_catalog_url = \"{models_url}\"\n\n[model_providers.codex-atomic.models]\n{models_table}{marker_end}"
     );
     let config_backup = PathBuf::from(format!("{}.bak-codex-atomic", config_path.display()));
     if !config_backup.exists() {
@@ -1607,6 +1757,9 @@ fn setup_codex(state: &Shared, body: &Value) -> Value {
     }
     let before = cfg.clone();
     cfg = upsert_block(&cfg, marker_start, marker_end, &provider_block);
+    // Let the core discover our model ids instead of falling back to a builtin
+    // default that the gateway does not serve.
+    cfg = set_table_key(&cfg, "features", "api_key_model_discovery", "true");
 
     // 4) Optional takeover of the default provider.
     let mut took_over = false;

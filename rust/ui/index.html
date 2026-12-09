@@ -2263,16 +2263,24 @@
   $("codexDoctorBtn").addEventListener("click", async () => {
     try {
       const r = await api("/api/ui/codex/doctor", { method: "POST", body: "{}" })
+      const bad = (r.checks || []).filter((c) => !c.ok)
       const text = (r.checks || [])
         .map((c) => `${c.ok ? "✓" : "✗"} ${c.label}\n    ${c.detail}`)
         .join("\n\n")
       await openInputModal({
-        title: r.ok ? "接入自检：全部通过" : "接入自检：有问题",
-        desc: r.ok ? "桌面端可以直接用这些模型了" : "按下面的 ✗ 逐条修，改完重启桌面端",
+        title: r.ok ? "接入自检：全部通过" : `接入自检：${bad.length} 项不通过`,
+        desc: r.ok
+          ? "桌面端可以直接用这些模型了"
+          : "✗ 的那几条就是「此模型不可用」的原因。点「修复接入」会按当前设置整段重写（不动其它配置）",
         value: text || r.report || "",
         multiline: true,
         wide: true,
       })
+      if (!r.ok && bad.length && confirm("要现在重写接入配置吗？（只动 codex-atomic 那一段，可「恢复原配置」撤回）")) {
+        await runCodexSetup(String(r.provider || "") !== "codex-atomic")
+        const again = await api("/api/ui/codex/doctor", { method: "POST", body: "{}" })
+        toast(again.ok ? "已修复：自检全部通过" : "已重写，仍有项目不通过，点「接入自检」看详情")
+      }
     } catch (err) {
       toast(`自检失败：${err.message}`)
     }

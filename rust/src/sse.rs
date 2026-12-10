@@ -95,6 +95,14 @@ pub fn build_responses_object(args: ResponsesObjectArgs<'_>) -> Value {
             output.push(item);
         }
     }
+    for img in args.images {
+        output.push(json!({
+            "id": if img.item_id.is_empty() { format!("ig_{}", util::random_hex(8)) } else { img.item_id.clone() },
+            "type": "image_generation_call",
+            "status": "completed",
+            "result": image_data_url(&img.result),
+        }));
+    }
 
     let mut metadata = json!({
         "upstream": "codex-cloud-backend",
@@ -136,6 +144,7 @@ pub struct ResponsesObjectArgs<'a> {
     pub text: &'a str,
     pub reasoning_text: &'a str,
     pub tool_calls: &'a [RenderableToolCall],
+    pub images: &'a [RenderableImage],
     pub msg_item_id: &'a str,
     pub reasoning_item_id: &'a str,
     pub usage: Option<&'a Usage>,
@@ -152,6 +161,21 @@ pub struct RenderableToolCall {
     pub kind: ToolKind,
     pub custom_input: String,
     pub item_id: String,
+}
+
+/// Native image_gen result rendered as a Responses `image_generation_call` item.
+#[derive(Clone, Debug)]
+pub struct RenderableImage {
+    pub item_id: String,
+    pub result: String,
+}
+
+pub fn image_data_url(result: &str) -> String {
+    if result.starts_with("data:") || result.starts_with("http://") || result.starts_with("https://") {
+        result.to_string()
+    } else {
+        format!("data:image/png;base64,{result}")
+    }
 }
 
 impl From<&ToolCallEvent> for RenderableToolCall {
@@ -179,6 +203,7 @@ pub struct Collected {
     pub applied: Option<String>,
     pub thread_id: String,
     pub tool_calls: Vec<RenderableToolCall>,
+    pub images: Vec<RenderableImage>,
     pub turn_error: Option<String>,
     pub error: Option<String>,
 }
@@ -207,6 +232,7 @@ pub async fn collect(mut stream: impl futures_util::Stream<Item = Event> + Unpin
                 }
             }
             Event::ToolCall(tc) => out.tool_calls.push(RenderableToolCall::from(&tc)),
+            Event::ImageGeneration { item_id, result, .. } => out.images.push(RenderableImage { item_id, result }),
             Event::TokenUsage(u) => out.usage = Some(u),
             Event::TurnCompleted {
                 usage,
@@ -258,6 +284,7 @@ pub fn render_json(parsed: &Parsed, c: &Collected, response_id: &str) -> Value {
             text: &c.text,
             reasoning_text: &c.reasoning,
             tool_calls: &c.tool_calls,
+            images: &c.images,
             msg_item_id: &format!("msg_{}", util::random_hex(8)),
             reasoning_item_id: &format!("rs_{}", util::random_hex(8)),
             usage: c.usage.as_ref(),
@@ -391,6 +418,7 @@ pub fn sse_body(
         let mut effective_model = parsed.model.clone();
         let mut applied = parsed.service_tier.clone();
         let mut tool_calls: Vec<RenderableToolCall> = vec![];
+        let mut images: Vec<RenderableImage> = vec![];
 
         let mut reasoning_opened = false;
         let mut reasoning_closed = false;
@@ -419,6 +447,7 @@ pub fn sse_body(
                     text: "",
                     reasoning_text: "",
                     tool_calls: &[],
+                    images: &[],
                     msg_item_id: &msg_item_id,
                     reasoning_item_id: &reasoning_item_id,
                     usage: None,
@@ -982,6 +1011,42 @@ pub fn sse_body(
                         }
                     }
                 }
+                Event::ImageGeneration { item_id, result, .. } => {
+                    close_reasoning!();
+                    close_text!();
+                    images.push(RenderableImage { item_id: item_id.clone(), result: result.clone() });
+                    let url = image_data_url(&result);
+                    match em.protocol {
+                        Protocol::Responses => {
+                            let out_idx = next_output_index;
+                            next_output_index += 1;
+                            let iid = if item_id.is_empty() { format!("ig_{}", util::random_hex(8)) } else { item_id.clone() };
+                            let seq = em.next_seq();
+                            em.sse(
+                                Some("response.output_item.added"),
+                                json!({ "type": "response.output_item.added", "sequence_number": seq, "output_index": out_idx, "item": { "id": iid, "type": "image_generation_call", "status": "in_progress" } }),
+                            );
+                            let seq = em.next_seq();
+                            em.sse(
+                                Some("response.output_item.done"),
+                                json!({ "type": "response.output_item.done", "sequence_number": seq, "output_index": out_idx, "item": { "id": iid, "type": "image_generation_call", "status": "completed", "result": url } }),
+                            );
+                        }
+                        Protocol::Chat => {
+                            em.sse(
+                                None,
+                                json!({ "id": chat_id, "object": "chat.completion.chunk", "created": created_at, "model": effective_model, "choices": [{ "index": 0, "delta": { "content": format!("\n\n![image]({url})") }, "finish_reason": Value::Null }] }),
+                            );
+                        }
+                        Protocol::Anthropic => {
+                            let block = anthropic_block_index;
+                            anthropic_block_index += 1;
+                            em.sse(Some("content_block_start"), json!({ "type": "content_block_start", "index": block, "content_block": { "type": "text", "text": "" } }));
+                            em.sse(Some("content_block_delta"), json!({ "type": "content_block_delta", "index": block, "delta": { "type": "text_delta", "text": format!("\n\n![image]({url})") } }));
+                            em.sse(Some("content_block_stop"), json!({ "type": "content_block_stop", "index": block }));
+                        }
+                    }
+                }
                 Event::AgentMessageCompleted { text: t, .. } => {
                     if !t.is_empty() {
                         fallback_text = t;
@@ -1090,6 +1155,7 @@ pub fn sse_body(
                         text: &text,
                         reasoning_text: &reasoning,
                         tool_calls: &tool_calls,
+                        images: &images,
                         msg_item_id: &msg_item_id,
                         reasoning_item_id: &reasoning_item_id,
                         usage: usage.as_ref(),
@@ -1175,6 +1241,7 @@ pub fn sse_body(
                         text: &text,
                         reasoning_text: &reasoning,
                         tool_calls: &tool_calls,
+                        images: &images,
                         msg_item_id: &msg_item_id,
                         reasoning_item_id: &reasoning_item_id,
                         usage: usage.as_ref(),

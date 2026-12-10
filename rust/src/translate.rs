@@ -769,6 +769,43 @@ fn trailing_tool_results_from_messages(messages: &[Value], chat_style: bool) -> 
     out
 }
 
+/// Inline base64 data-URIs inside text/tool output are counted as plain text
+/// tokens upstream and blow the context window (the Node edition strips them).
+/// Real image items are kept; inline data-URIs become a placeholder.
+pub fn strip_data_image_uris(s: &str) -> String {
+    if !s.contains("data:image/") {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find("data:image/") {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        let end = tail
+            .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ')' || c == ']' || c == '}')
+            .unwrap_or(tail.len());
+        out.push_str("[image omitted]");
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Head+tail truncation with an explicit marker, char-safe.
+pub fn truncate_head_tail(s: &str, cap: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if cap == 0 || chars.len() <= cap {
+        return s.to_string();
+    }
+    let head = cap / 2;
+    let tail = cap - head;
+    let omitted = chars.len() - cap;
+    let mut out: String = chars[..head].iter().collect();
+    out.push_str(&format!("\n...[truncated {omitted} chars of {} total]...\n", chars.len()));
+    out.extend(chars[chars.len() - tail..].iter());
+    out
+}
+
 pub fn parse_responses(body: &Value, defaults: &Defaults) -> Parsed {
     let model = config::strip_provider_prefix(&{
         let m = util::get_string(body, "model");
@@ -854,8 +891,9 @@ pub fn parse_responses(body: &Value, defaults: &Defaults) -> Parsed {
                             turns.push(Turn {
                                 role: "tool".into(),
                                 text: format!(
-                                    "[Tool Output {}]: {out_str}",
-                                    util::get_string_map(o, "call_id")
+                                    "[Tool Output {}]: {}",
+                                    util::get_string_map(o, "call_id"),
+                                    truncate_head_tail(&strip_data_image_uris(&out_str), 60_000)
                                 ),
                                 images: vec![],
                             });
@@ -870,6 +908,7 @@ pub fn parse_responses(body: &Value, defaults: &Defaults) -> Parsed {
                             }
                         };
                         let (text, images) = extract_text_and_images(o.get("content"));
+                        let text = truncate_head_tail(&strip_data_image_uris(&text), 200_000);
                         if role == "system" {
                             if !text.trim().is_empty() {
                                 sys_parts.push(text.trim().to_string());
@@ -893,11 +932,17 @@ pub fn parse_responses(body: &Value, defaults: &Defaults) -> Parsed {
             for item in items.iter().rev() {
                 let ty = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 if ty == "function_call_output" || ty == "custom_tool_call_output" {
+                    let content = match item.get("output") {
+                        Some(Value::String(s)) => {
+                            Value::String(truncate_head_tail(&strip_data_image_uris(s), 60_000))
+                        }
+                        other => other.cloned().unwrap_or(Value::Null),
+                    };
                     tool_results.insert(
                         0,
                         ToolResult {
                             call_id: util::get_string(item, "call_id"),
-                            content: item.get("output").cloned().unwrap_or(Value::Null),
+                            content,
                             is_error: false,
                         },
                     );

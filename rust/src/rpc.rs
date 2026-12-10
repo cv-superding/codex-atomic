@@ -313,6 +313,9 @@ pub struct PrewarmOptions {
     pub disable_apps: bool,
     pub ephemeral: bool,
     pub thread_source: String,
+    /// Console-adjustable context window; forwarded as config.model_context_window
+    /// so the limit actually reaches the upstream session (not just the catalog).
+    pub context_window: Option<i64>,
 }
 
 impl Default for PrewarmOptions {
@@ -328,6 +331,7 @@ impl Default for PrewarmOptions {
             disable_apps: true,
             ephemeral: true,
             thread_source: "aeon_child".into(),
+            context_window: None,
         }
     }
 }
@@ -361,8 +365,16 @@ pub async fn prewarm(
     if let Some(policy) = opts.approval_policy.clone() {
         req["approvalPolicy"] = json!({ "string": policy });
     }
+    let mut cfg = json!({});
     if opts.disable_apps {
-        req["config"] = json!({ "features": { "flags": { "apps": false } } });
+        cfg["features"] = json!({ "flags": { "apps": false } });
+    }
+    if let Some(w) = opts.context_window.filter(|w| *w > 0) {
+        // Upstream caps per model; 1.05M is the observed ceiling for sol family.
+        cfg["model_context_window"] = json!(w.min(1_050_000));
+    }
+    if !cfg.as_object().map(|o| o.is_empty()).unwrap_or(true) {
+        req["config"] = cfg;
     }
     if !opts.dynamic_tools.is_empty() {
         req["dynamicTools"] = json!({ "values": opts.dynamic_tools });

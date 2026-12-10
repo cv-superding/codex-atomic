@@ -107,6 +107,11 @@ pub enum Event {
         text: String,
         phase: Value,
     },
+    ImageGeneration {
+        item_id: String,
+        result: String,
+        revised_prompt: String,
+    },
     TokenUsage(Usage),
     TurnStarted {
         thread_id: String,
@@ -251,6 +256,16 @@ impl Event {
             Event::Error { message, raw } => {
                 json!({ "type": "error", "message": message, "raw": raw })
             }
+            Event::ImageGeneration {
+                item_id,
+                result,
+                revised_prompt,
+            } => json!({
+                "type": "image_generation_completed",
+                "itemId": item_id,
+                "result": result,
+                "revisedPrompt": revised_prompt,
+            }),
             Event::RawFrame(v) => v.clone(),
         }
     }
@@ -606,6 +621,18 @@ async fn pump_attach(
                     text: util::get_string(msg, "text"),
                     phase: msg.get("phase").cloned().unwrap_or(Value::Null),
                 });
+            } else if let Some(ig) = p.get("item").and_then(|i| i.get("imageGeneration")) {
+                // Native built-in image_gen results arrive as itemCompleted with
+                // an imageGeneration payload; ignoring them made image turns
+                // look empty/broken compared to the Node edition.
+                let result = util::get_string(ig, "result");
+                if !result.is_empty() {
+                    emit!(Event::ImageGeneration {
+                        item_id: util::get_string(ig, "id"),
+                        result,
+                        revised_prompt: util::get_string(ig, "revisedPrompt"),
+                    });
+                }
             }
             continue;
         }

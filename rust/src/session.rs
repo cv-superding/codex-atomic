@@ -430,6 +430,10 @@ pub async fn acquire_thread(
             developer_instructions: args.developer_instructions.clone(),
             base_instructions: args.base_instructions.clone(),
             dynamic_tools: args.dynamic_tools.clone(),
+            context_window: {
+                let (ctx, _) = crate::server::current_limits();
+                if ctx > 0 { Some(ctx) } else { None }
+            },
             ..Default::default()
         },
     )
@@ -482,6 +486,10 @@ fn spawn_replenish(
                 model,
                 service_tier: tier,
                 developer_instructions,
+                context_window: {
+                    let (ctx, _) = crate::server::current_limits();
+                    if ctx > 0 { Some(ctx) } else { None }
+                },
                 ..Default::default()
             },
         )

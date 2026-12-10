@@ -62,6 +62,28 @@ pub fn record_stream_error(model: &str, message: &str) {
     }
 }
 
+/// Console-adjustable (context, maxOutput) limits, read by the session layer so
+/// the values actually reach the upstream session config and the catalog.
+pub fn current_limits() -> (i64, i64) {
+    if let Some(state) = GLOBAL.get() {
+        let store = state.store.lock().unwrap();
+        let s = store.get();
+        let ctx = s
+            .get("limits")
+            .and_then(|l| l.get("context"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let out = s
+            .get("limits")
+            .and_then(|l| l.get("maxOutput"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        (ctx, out)
+    } else {
+        (0, 0)
+    }
+}
+
 /// Port the desktop config currently points at for our provider table.
 pub fn desktop_config_port() -> Option<u16> {
     let path = config::codex_home().join("config.toml");

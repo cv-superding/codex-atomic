@@ -2310,11 +2310,11 @@
       await loadState()
       const reqs = appState?.recentRequests || []
       const text = reqs.length
-        ? reqs.map((r) => `[${r.at}] ${r.method} ${r.path}  body=${r.bytes < 0 ? "chunked" : r.bytes + "B"}  -> ${r.status}  ${r.ms}ms`).join("\n")
+        ? reqs.map((r) => `[${r.at}] ${r.method} ${r.path}  body=${r.bytes < 0 ? "chunked" : r.bytes + "B"}  -> ${r.status}  ${r.ms}ms  [${r.outcome || "streaming"}]`).join("\n")
         : "还没有 API 请求到达本网关。若桌面端报错而这里为空，说明桌面端打到了别的端口/别的实例。"
       await openInputModal({
         title: `请求日志（${reqs.length}）`,
-        desc: "每条到达本网关的模型请求：时间/路径/请求体大小/状态/耗时。用来确认桌面端是否真的打到这个实例。",
+        desc: "每条到达本网关的模型请求：时间/路径/请求体大小/状态/耗时/流结局。200 只代表请求被接受；方括号里才是这一轮真正的结局（completed / failed / client-disconnected）。",
         value: text,
         multiline: true,
         wide: true,

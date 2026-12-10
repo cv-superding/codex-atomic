@@ -405,6 +405,7 @@ impl StateStore {
             "bytes": bytes,
             "status": status,
             "ms": ms,
+            "outcome": "streaming",
         });
         let arr = self
             .state
@@ -415,6 +416,23 @@ impl StateStore {
         if let Some(list) = arr.as_array_mut() {
             list.insert(0, entry);
             list.truncate(50);
+        }
+        self.save();
+    }
+
+    /// Fill in how the stream actually ended (completed / failed / client left /
+    /// silent upstream end). The access line alone only proves the request was
+    /// accepted; this is what tells apart "upstream broke" from "desktop gave up".
+    pub fn finish_request(&mut self, outcome: &str) {
+        let outcome: String = outcome.chars().take(300).collect();
+        if let Some(list) = self
+            .state
+            .get_mut("recentRequests")
+            .and_then(|v| v.as_array_mut())
+        {
+            if let Some(first) = list.first_mut() {
+                first["outcome"] = json!(outcome);
+            }
         }
         self.save();
     }

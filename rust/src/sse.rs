@@ -726,6 +726,21 @@ pub fn sse_body(
                 item = stream.next() => item,
                 _ = keepalive.tick() => {
                     em.send(": keepalive\n\n".to_string());
+                    // A real event as well: some clients reset their stream-idle timer only on
+                    // events, so a slow first token on a big history must not look like a dead
+                    // stream (that produced endless "stream disconnected" retries).
+                    if parsed.protocol == Protocol::Responses {
+                        let obj = json!({
+                            "id": resp_id,
+                            "object": "response",
+                            "created_at": created_at,
+                            "status": "in_progress",
+                            "model": effective_model,
+                            "output": [],
+                        });
+                        let seq = em.next_seq();
+                        em.send(format!("event: response.in_progress\ndata: {}\n\n", serde_json::json!({ "type": "response.in_progress", "response": obj, "sequence_number": seq })));
+                    }
                     continue;
                 }
             };
@@ -1086,11 +1101,12 @@ pub fn sse_body(
         // silently; the desktop then reports "stream closed before
         // response.completed" or guesses a context overflow, with nothing in
         // the error log. Make that case explicit and recorded instead.
-        if failed.is_none() && !saw_terminal {
+        if failed.is_none() && !saw_terminal && !em.closed {
             let msg = "上游流提前结束：未收到完成事件（网关已记录；多为上游中断、凭据失效或网络问题，请重试或查看最近错误）".to_string();
             crate::server::record_stream_error(&effective_model, &msg);
             failed = Some(msg);
         }
+        let failed_snapshot = failed.clone();
 
         if failed.is_none() {
             // Upstream may coalesce text into itemCompleted without deltas.
@@ -1273,6 +1289,14 @@ pub fn sse_body(
             }
         }
 
+        let outcome = if em.closed {
+            "client-disconnected（桌面端先断开，多为它的流空闲超时）".to_string()
+        } else if let Some(f) = &failed_snapshot {
+            format!("failed: {f}")
+        } else {
+            "completed".to_string()
+        };
+        crate::server::finish_request(&outcome);
     });
 
     Body::from_stream(tokio_stream::wrappers::UnboundedReceiverStream::new(rx))

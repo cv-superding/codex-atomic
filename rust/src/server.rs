@@ -62,6 +62,16 @@ pub fn record_stream_error(model: &str, message: &str) {
     }
 }
 
+/// How the last logged request's stream actually ended; shown in the console
+/// request log so a 200 header is never mistaken for a finished turn.
+pub fn finish_request(outcome: &str) {
+    if let Some(state) = GLOBAL.get() {
+        let mut store = state.store.lock().unwrap();
+        store.finish_request(outcome);
+    }
+    eprintln!("[codex-atomic] stream outcome: {outcome}");
+}
+
 /// Console-adjustable (context, maxOutput) limits, read by the session layer so
 /// the values actually reach the upstream session config and the catalog.
 pub fn current_limits() -> (i64, i64) {

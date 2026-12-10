@@ -81,20 +81,42 @@ pub async fn call_unary(
 ) -> RpcResult<Value> {
     let headers = build_headers(cred, "application/json")?;
     let body = json!({ "method": method, "request": request });
-    let res = client
-        .post(config::ASB_GRPC_URL)
-        .headers(headers)
-        .json(&body)
-        .timeout(Duration::from_secs(120))
-        .send()
-        .await
-        .map_err(|e| RpcError {
+    // Transport-level failures (connection reset / TLS EOF, common on flaky or
+    // proxied links) are retried a couple of times before surfacing; HTTP error
+    // statuses are NOT retried here.
+    let mut sent = None;
+    let mut last_err: Option<reqwest::Error> = None;
+    for attempt in 0..3u32 {
+        match client
+            .post(config::ASB_GRPC_URL)
+            .headers(headers.clone())
+            .json(&body)
+            .timeout(Duration::from_secs(120))
+            .send()
+            .await
+        {
+            Ok(r) => {
+                sent = Some(r);
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 2 {
+                    tokio::time::sleep(Duration::from_millis(400 * (attempt as u64 + 1))).await;
+                }
+            }
+        }
+    }
+    let res = sent.ok_or_else(|| {
+        let e = last_err.unwrap();
+        RpcError {
             message: format!("ASB {method} request failed: {}", if crate::engine::is_raw_debug() { format!("{e:?}") } else { e.to_string() }),
             http: 0,
             code: None,
             sign_in: false,
             body: Value::Null,
-        })?;
+        }
+    })?;
 
     let status = res.status().as_u16();
     let text = res.text().await.unwrap_or_default();
@@ -668,16 +690,30 @@ pub async fn open_attach(
     thread_id: &str,
 ) -> RpcResult<AttachStream> {
     let headers = build_headers(cred, "application/x-ndjson")?;
-    let res = client
-        .post(config::ASB_GRPC_URL)
-        .headers(headers)
-        .body(
-            json!({ "method": config::rpc::ATTACH, "request": { "threadId": thread_id } })
-                .to_string(),
-        )
-        .send()
-        .await
-        .map_err(|e| RpcError::plain(format!("ASB ThreadService/Attach request failed: {e}")))?;
+    let payload = json!({ "method": config::rpc::ATTACH, "request": { "threadId": thread_id } }).to_string();
+    let mut sent = None;
+    let mut last_err: Option<reqwest::Error> = None;
+    for attempt in 0..3u32 {
+        match client
+            .post(config::ASB_GRPC_URL)
+            .headers(headers.clone())
+            .body(payload.clone())
+            .send()
+            .await
+        {
+            Ok(r) => {
+                sent = Some(r);
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 2 {
+                    tokio::time::sleep(Duration::from_millis(400 * (attempt as u64 + 1))).await;
+                }
+            }
+        }
+    }
+    let res = sent.ok_or_else(|| RpcError::plain(format!("ASB ThreadService/Attach request failed: {}", last_err.unwrap())))?;
 
     let status = res.status().as_u16();
     let content_type = res

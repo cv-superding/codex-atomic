@@ -395,6 +395,30 @@ impl StateStore {
         self.save();
     }
 
+    /// Access log: proves whether the desktop actually reaches THIS instance,
+    /// on which port, with what body size and which status came back.
+    pub fn record_request(&mut self, method: &str, path: &str, bytes: i64, status: u16, ms: u64) {
+        let entry = json!({
+            "at": util::now_iso(),
+            "method": method,
+            "path": path,
+            "bytes": bytes,
+            "status": status,
+            "ms": ms,
+        });
+        let arr = self
+            .state
+            .as_object_mut()
+            .unwrap()
+            .entry("recentRequests".to_string())
+            .or_insert_with(|| json!([]));
+        if let Some(list) = arr.as_array_mut() {
+            list.insert(0, entry);
+            list.truncate(50);
+        }
+        self.save();
+    }
+
     pub fn record_usage(&mut self, model_id: &str, usage: Option<&Value>) {
         if let Some(m) = self
             .state
@@ -629,6 +653,7 @@ impl StateStore {
             "limits": limits,
             "usageHistory": history,
             "recentErrors": s.get("recentErrors").cloned().unwrap_or(json!([])),
+            "recentRequests": s.get("recentRequests").cloned().unwrap_or(json!([])),
         })
     }
 }

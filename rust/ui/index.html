@@ -1364,6 +1364,7 @@
         <button type="button" class="link-btn" id="codexTakeoverBtn">接管桌面端</button>
         <button type="button" class="link-btn" id="codexDoctorBtn">接入自检</button>
         <button type="button" class="link-btn" id="recentErrorsBtn">最近错误</button>
+        <button type="button" class="link-btn" id="recentRequestsBtn">请求日志</button>
         <button type="button" class="link-btn" id="codexRestoreBtn">恢复原配置</button>
         <button type="button" class="link-btn" id="copyConfigBtn">复制 JSON</button>
         <button type="button" class="link-btn" id="resetBtn">还原</button>
@@ -2296,6 +2297,24 @@
       await openInputModal({
         title: `最近错误（${errs.length}）`,
         desc: "这里显示上游拒绝请求的真实原因；桌面端只会显示笼统的「超时/不可用」",
+        value: text,
+        multiline: true,
+        wide: true,
+      })
+    } catch (err) {
+      toast(`读取失败：${err.message}`)
+    }
+  })
+  $("recentRequestsBtn").addEventListener("click", async () => {
+    try {
+      await loadState()
+      const reqs = appState?.recentRequests || []
+      const text = reqs.length
+        ? reqs.map((r) => `[${r.at}] ${r.method} ${r.path}  body=${r.bytes < 0 ? "chunked" : r.bytes + "B"}  -> ${r.status}  ${r.ms}ms`).join("\n")
+        : "还没有 API 请求到达本网关。若桌面端报错而这里为空，说明桌面端打到了别的端口/别的实例。"
+      await openInputModal({
+        title: `请求日志（${reqs.length}）`,
+        desc: "每条到达本网关的模型请求：时间/路径/请求体大小/状态/耗时。用来确认桌面端是否真的打到这个实例。",
         value: text,
         multiline: true,
         wide: true,

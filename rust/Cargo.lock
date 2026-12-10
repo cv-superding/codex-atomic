@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "codex-atomic"
-version = "2.0.7"
+version = "2.0.8"
 dependencies = [
  "async-stream",
  "axum",

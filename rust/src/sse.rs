@@ -689,6 +689,7 @@ pub fn sse_body(
         }
 
         let mut failed: Option<String> = None;
+        let mut saw_terminal = false;
 
         while !em.closed {
             let next = tokio::select! {
@@ -1006,12 +1007,24 @@ pub fn sse_body(
                     if let Some(e) = error {
                         failed = Some(e);
                     }
+                    saw_terminal = true;
                 }
                 Event::Error { message, .. } => {
                     failed = Some(message);
+                    saw_terminal = true;
                 }
                 _ => {}
             }
+        }
+
+        // A stream that ends without any terminal upstream event used to close
+        // silently; the desktop then reports "stream closed before
+        // response.completed" or guesses a context overflow, with nothing in
+        // the error log. Make that case explicit and recorded instead.
+        if failed.is_none() && !saw_terminal {
+            let msg = "上游流提前结束：未收到完成事件（网关已记录；多为上游中断、凭据失效或网络问题，请重试或查看最近错误）".to_string();
+            crate::server::record_stream_error(&effective_model, &msg);
+            failed = Some(msg);
         }
 
         if failed.is_none() {

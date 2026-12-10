@@ -100,65 +100,34 @@ fn can_bind(host: &str, port: u16) -> bool {
     StdTcpListener::bind((host, port)).is_ok()
 }
 
-/// A stale gateway from an earlier run keeps the default port, the new instance
-/// slides to port+1, and the desktop keeps talking to the *old* one — console
-/// tests pass while every desktop turn times out. Reclaim the port instead:
-/// only ever kill a process that is verifiably another codex-atomic.
+/// A stale gateway from an earlier run keeps the port (or shares it via
+/// SO_REUSEADDR, which Node/libuv sets), the new instance slides or splits
+/// traffic, and the desktop keeps talking to the *old* one — console tests
+/// pass while every desktop turn fails. Reclaim the port from every verifiable
+/// gateway process: our own exe copies AND the Node edition of this plugin.
 fn reclaim_stale_port(host: &str, port: u16) -> bool {
-    use std::io::{Read, Write};
-    // 1) Is the occupant actually a codex-atomic gateway?
-    let Ok(mut sock) = std::net::TcpStream::connect((host, port)) else {
-        return false;
-    };
-    let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(1500)));
-    let _ = sock.set_write_timeout(Some(std::time::Duration::from_millis(1500)));
-    let req = format!("GET /health HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
-    if sock.write_all(req.as_bytes()).is_err() {
-        return false;
-    }
-    let mut buf = Vec::new();
-    let _ = sock.read_to_end(&mut buf);
-    let text = String::from_utf8_lossy(&buf);
-    if !text.contains("\"provider\":\"codex-atomic\"") {
-        return false;
-    }
-
-    // 2) Find the owning PID and verify the image name before killing.
+    let _ = host;
     #[cfg(windows)]
     {
-        let out = std::process::Command::new("netstat")
-            .args(["-ano", "-p", "TCP"])
-            .output();
-        let Ok(out) = out else { return false };
-        let listing = String::from_utf8_lossy(&out.stdout);
-        let needle = format!(":{port}");
-        let mut pids: Vec<String> = vec![];
-        for line in listing.lines() {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 5
-                && parts[0].eq_ignore_ascii_case("TCP")
-                && parts[1].ends_with(&needle)
-                && parts[3].eq_ignore_ascii_case("LISTENING")
-            {
-                pids.push(parts[4].to_string());
-            }
+        let pids = listening_pids(port);
+        if pids.is_empty() {
+            return false;
         }
+        let info = process_info(&pids);
+        let me = std::process::id();
         let mut killed = false;
         for pid in pids {
-            let Ok(task) = std::process::Command::new("tasklist")
-                .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-                .output()
-            else {
+            if pid == me {
                 continue;
-            };
-            let name = String::from_utf8_lossy(&task.stdout).to_lowercase();
-            if !name.contains("codex-atomic") {
+            }
+            let Some((image, cmd)) = info.get(&pid) else { continue };
+            if !is_gateway_process(image, cmd) {
                 continue;
             }
             let _ = std::process::Command::new("taskkill")
-                .args(["/PID", &pid, "/F"])
+                .args(["/PID", &pid.to_string(), "/F"])
                 .output();
-            eprintln!("[codex-atomic] reclaimed port {port} from stale instance (pid {pid})");
+            eprintln!("[codex-atomic] reclaimed port {port} from stale gateway (pid {pid}, {image})");
             killed = true;
         }
         if killed {
@@ -170,6 +139,89 @@ fn reclaim_stale_port(host: &str, port: u16) -> bool {
     {
         false
     }
+}
+
+#[cfg(windows)]
+fn listening_pids(port: u16) -> Vec<u32> {
+    let Ok(out) = std::process::Command::new("netstat")
+        .args(["-ano", "-p", "TCP"])
+        .output()
+    else {
+        return vec![];
+    };
+    let listing = String::from_utf8_lossy(&out.stdout);
+    let needle = format!(":{port}");
+    let mut pids: Vec<u32> = vec![];
+    for line in listing.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 5
+            && parts[0].eq_ignore_ascii_case("TCP")
+            && parts[1].ends_with(&needle)
+            && parts[3].eq_ignore_ascii_case("LISTENING")
+        {
+            if let Ok(p) = parts[4].parse::<u32>() {
+                if !pids.contains(&p) {
+                    pids.push(p);
+                }
+            }
+        }
+    }
+    pids
+}
+
+/// pid -> (image name, command line). One tasklist + one CIM query for all pids.
+#[cfg(windows)]
+fn process_info(pids: &[u32]) -> std::collections::HashMap<u32, (String, String)> {
+    let mut map: std::collections::HashMap<u32, (String, String)> = std::collections::HashMap::new();
+    if let Ok(out) = std::process::Command::new("tasklist")
+        .args(["/FO", "CSV", "/NH"])
+        .output()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let fields: Vec<&str> = line.split("\",\"").collect();
+            if fields.len() >= 2 {
+                let name = fields[0].trim_matches('"').to_string();
+                if let Ok(pid) = fields[1].trim_matches('"').parse::<u32>() {
+                    if pids.contains(&pid) {
+                        map.entry(pid).or_insert_with(|| (name.clone(), String::new()));
+                    }
+                }
+            }
+        }
+    }
+    let filter = pids
+        .iter()
+        .map(|p| format!("ProcessId={p}"))
+        .collect::<Vec<_>>()
+        .join(" or ");
+    let script = format!(
+        "Get-CimInstance Win32_Process -Filter '{filter}' | ForEach-Object {{ \"$($_.ProcessId)|$($_.CommandLine)\" }}"
+    );
+    if let Ok(out) = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .output()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some((pid, cmd)) = line.split_once('|') {
+                if let Ok(pid) = pid.trim().parse::<u32>() {
+                    if let Some(entry) = map.get_mut(&pid) {
+                        entry.1 = cmd.to_string();
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+#[cfg(windows)]
+fn is_gateway_process(image: &str, cmd: &str) -> bool {
+    let i = image.to_lowercase();
+    let c = cmd.to_lowercase();
+    i.contains("codex-atomic")
+        || c.contains("codex-atomic")
+        || c.contains("codex-aeon")
+        || (i.contains("node") && c.contains("atomic"))
 }
 
 fn find_browser() -> Option<PathBuf> {
@@ -251,6 +303,16 @@ async fn main() {
     if !can_bind(&host, requested) {
         reclaim_stale_port(&host, requested);
     }
+    // The desktop config may point at a different (stale) port; clear that one
+    // too so the alias listener below can serve it instead of a dead gateway.
+    // Test runs (--state) never kill processes outside their own port.
+    if args.state.is_none() {
+        if let Some(q) = server::desktop_config_port() {
+            if q != requested && !can_bind(&host, q) {
+                reclaim_stale_port(&host, q);
+            }
+        }
+    }
     let mut chosen: Option<(u16, tokio::net::TcpListener)> = None;
     for candidate in requested..=requested.saturating_add(9) {
         if !can_bind(&host, candidate) {
@@ -293,9 +355,55 @@ async fn main() {
         app = app.fallback_service(tower::service_fn(move |req: axum::http::Request<axum::body::Body>| {
             let st = bound.clone();
             async move {
-                Ok::<_, std::convert::Infallible>(server::handle_with(st, req).await)
+                let started = std::time::Instant::now();
+                let method = req.method().to_string();
+                let path = req.uri().path().to_string();
+                let bytes = req
+                    .headers()
+                    .get(axum::http::header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .unwrap_or(-1);
+                let resp = server::handle_with(st.clone(), req).await;
+                if path.starts_with("/v1/") || path == "/responses" || path == "/chat/completions" || path == "/messages" {
+                    let status = resp.status().as_u16();
+                    let ms = started.elapsed().as_millis() as u64;
+                    let mut store = st.store.lock().unwrap();
+                    store.record_request(&method, &path, bytes, status, ms);
+                }
+                Ok::<_, std::convert::Infallible>(resp)
             }
         }));
+    }
+
+    // Port-drift immunity: the desktop may still point at an older port (config
+    // written by a previous instance). Listen there too when it is free, and
+    // heal our own provider table to the live port so a restart always lands
+    // on this instance. Test runs (--state) never touch the real config.
+    let mut aliases: Vec<u16> = Vec::new();
+    if args.state.is_none() {
+        if let Some(q) = server::desktop_config_port() {
+            if q != port {
+                aliases.push(q);
+            }
+        }
+    }
+    if requested != port && !aliases.contains(&requested) {
+        aliases.push(requested);
+    }
+    for q in aliases {
+        if can_bind(&host, q) {
+            if let Ok(l) = tokio::net::TcpListener::bind((host.as_str(), q)).await {
+                let alias_app = app.clone();
+                tokio::spawn(async move {
+                    let _ = axum::serve(l, alias_app).await;
+                });
+                eprintln!("[codex-atomic] alias listener on {q} (stale desktop config port)");
+            }
+        }
+    }
+    if args.state.is_none() && port == config::default_port() && server::sync_desktop_port(port) {
+        eprintln!("[codex-atomic] desktop config port healed to {port}");
     }
 
     let url = format!("http://{host}:{port}/");

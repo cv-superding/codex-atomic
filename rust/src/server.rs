@@ -19,7 +19,21 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const UI_HTML: &str = include_str!("../ui/index.html");
-const MAX_BODY: usize = 10 * 1024 * 1024;
+/// Request bodies carry the whole thread history, including base64 images and
+/// tool outputs. A small cap here makes Codex report a bogus "context window"
+/// error (it maps rejected payloads to context overflow), so keep it generous
+/// and overridable for diagnostics.
+const MAX_BODY_MB_DEFAULT: usize = 512;
+
+fn max_body_bytes() -> usize {
+    std::env::var("CODEX_ATOMIC_MAX_BODY_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|mb| *mb >= 1)
+        .unwrap_or(MAX_BODY_MB_DEFAULT)
+        * 1024
+        * 1024
+}
 
 pub struct AppState {
     pub store: Mutex<StateStore>,
@@ -46,6 +60,55 @@ pub fn record_stream_error(model: &str, message: &str) {
         let mut store = state.store.lock().unwrap();
         store.record_error(model, message);
     }
+}
+
+/// Port the desktop config currently points at for our provider table.
+pub fn desktop_config_port() -> Option<u16> {
+    let path = config::codex_home().join("config.toml");
+    let cfg = std::fs::read_to_string(path).ok()?;
+    let section = cfg.split("[model_providers.codex-atomic]").nth(1)?;
+    let end = section.find("\n[").unwrap_or(section.len());
+    for line in section[..end].lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("base_url") {
+            if let Some(url) = rest.split('=').nth(1) {
+                let u = url.trim().trim_matches('"');
+                if let Some(tail) = u.rsplit(':').next() {
+                    let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    if let Ok(p) = digits.parse::<u16>() {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Heal only our own provider table's port to the live listener, so a desktop
+/// restart always lands on the running instance. Never touches other tables.
+pub fn sync_desktop_port(port: u16) -> bool {
+    let Some(old) = desktop_config_port() else { return false };
+    if old == port {
+        return false;
+    }
+    let path = config::codex_home().join("config.toml");
+    let Ok(cfg) = std::fs::read_to_string(&path) else { return false };
+    let Some(idx) = cfg.find("[model_providers.codex-atomic]") else { return false };
+    let rest = &cfg[idx..];
+    let end = rest.find("\n[").map(|i| idx + i).unwrap_or(cfg.len());
+    let needle = format!(":{old}/");
+    let repl = format!(":{port}/");
+    let section = &cfg[idx..end];
+    if !section.contains(&needle) {
+        return false;
+    }
+    let healed = section.replace(&needle, &repl);
+    let mut out = String::with_capacity(cfg.len());
+    out.push_str(&cfg[..idx]);
+    out.push_str(&healed);
+    out.push_str(&cfg[end..]);
+    std::fs::write(&path, out).is_ok()
 }
 
 pub fn build_client() -> reqwest::Client {
@@ -156,12 +219,18 @@ fn extract_caller_token(req: &Request<Body>) -> String {
 }
 
 async fn read_json_body(req: Request<Body>) -> Result<Value, Response> {
-    let bytes = to_bytes(req.into_body(), MAX_BODY)
+    let limit = max_body_bytes();
+    let bytes = to_bytes(req.into_body(), limit)
         .await
         .map_err(|e| {
+            let msg = format!(
+                "Request body error: {e}. Gateway limit is {} MB; the thread history on the wire is larger (base64 images/tool outputs count fully even though their token estimate is small).",
+                limit / 1024 / 1024
+            );
+            crate::server::record_stream_error("-", &msg);
             json_response(
                 StatusCode::BAD_REQUEST,
-                error_body(format!("Request body error: {e}"), "invalid_request_error"),
+                error_body(msg, "invalid_request_error"),
                 "*",
             )
         })?;

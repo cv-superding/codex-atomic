@@ -1,6 +1,6 @@
 {
   "name": "codex-atomic",
-  "version": "2.0.9",
+  "version": "2.1.0",
   "private": true,
   "description": "Codex Atomic — a 2 MB Rust gateway that turns Codex Cloud threads into OpenAI / Anthropic compatible APIs, and a magpie provider plugin.",
   "type": "module",

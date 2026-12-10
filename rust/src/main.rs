@@ -28,6 +28,82 @@ struct Args {
     open: bool,
 }
 
+/// Single-instance enforcement for the double-click case: a named mutex plus an
+/// instance info file. A second launch hands the user the running console
+/// instead of spawning a competing gateway. Explicit --port/--state runs (dev,
+/// tests) and CODEX_ATOMIC_NO_SINGLETON=1 opt out.
+#[cfg(windows)]
+mod singleton {
+    use std::path::PathBuf;
+    extern "system" {
+        fn CreateMutexW(attrs: *mut std::ffi::c_void, initial_owner: i32, name: *const u16) -> *mut std::ffi::c_void;
+        fn GetLastError() -> u32;
+        fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
+    }
+    pub struct Guard(pub *mut std::ffi::c_void);
+    unsafe impl Send for Guard {}
+
+    pub fn instance_file() -> PathBuf {
+        crate::config::state_path().with_file_name("codex-atomic-instance.json")
+    }
+
+    pub fn enabled(args: &super::Args) -> bool {
+        args.port.is_none()
+            && args.state.is_none()
+            && std::env::var("CODEX_ATOMIC_NO_SINGLETON")
+                .map(|v| v != "1")
+                .unwrap_or(true)
+    }
+
+    /// First instance gets Some(guard); a second instance opens the running
+    /// console (when allowed) and exits, so old+new never coexist.
+    pub fn acquire(open_console: bool) -> Option<Guard> {
+        let name: Vec<u16> = "Local\\codex-atomic-singleton-v1"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let h = CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr());
+            if h.is_null() {
+                return None;
+            }
+            if GetLastError() == 183 {
+                CloseHandle(h);
+                if let Ok(txt) = std::fs::read_to_string(instance_file()) {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                        let url = v.get("consoleUrl").and_then(|x| x.as_str()).unwrap_or("");
+                        let port = v.get("port").and_then(|x| x.as_u64()).unwrap_or(0);
+                        if port > 0
+                            && std::net::TcpStream::connect(("127.0.0.1", port as u16)).is_ok()
+                        {
+                            eprintln!("[codex-atomic] already running on port {port}; opening its console instead of starting a second gateway");
+                            if open_console && !url.is_empty() {
+                                crate::open_window(url);
+                            }
+                            std::process::exit(0);
+                        }
+                    }
+                }
+                eprintln!("[codex-atomic] another instance is running but its console info is missing; close the old window first");
+                std::process::exit(1);
+            }
+            Some(Guard(h))
+        }
+    }
+
+    pub fn publish(port: u16, host: &str, console_url: &str) {
+        let v = serde_json::json!({
+            "pid": std::process::id(),
+            "port": port,
+            "host": host,
+            "consoleUrl": console_url,
+            "version": env!("CARGO_PKG_VERSION"),
+            "at": crate::util::now_iso(),
+        });
+        let _ = std::fs::write(instance_file(), serde_json::to_vec_pretty(&v).unwrap_or_default());
+    }
+}
+
 fn parse_args() -> Args {
     let headless = std::env::var("CODEX_ATOMIC_NO_OPEN").map(|v| v != "0").unwrap_or(false);
     let mut args = Args {
@@ -294,6 +370,16 @@ fn open_default(url: &str) -> std::io::Result<()> {
 #[tokio::main]
 async fn main() {
     let args = parse_args();
+    // Single instance for the double-click case; a second launch opens the
+    // running console and exits instead of spawning a competing gateway.
+    #[cfg(windows)]
+    let singleton_on = singleton::enabled(&args);
+    #[cfg(windows)]
+    let _singleton_guard = if singleton_on {
+        singleton::acquire(args.open)
+    } else {
+        None
+    };
     let host = args.host.unwrap_or_else(config::default_host);
     let requested = args.port.unwrap_or_else(config::default_port);
 
@@ -408,6 +494,10 @@ async fn main() {
 
     let url = format!("http://{host}:{port}/");
     let console_url = format!("{url}?token={ui_token}");
+    #[cfg(windows)]
+    if singleton_on {
+        singleton::publish(port, &host, &console_url);
+    }
     println!("[codex-atomic] v{} — Rust edition", env!("CARGO_PKG_VERSION"));
     println!("[codex-atomic] Console      {console_url}");
     println!("[codex-atomic] OpenAI base  http://{host}:{port}/v1");

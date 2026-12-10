@@ -1,6 +1,6 @@
 [package]
 name = "codex-atomic"
-version = "2.0.9"
+version = "2.1.0"
 edition = "2021"
 rust-version = "1.80"
 description = "Wrap Codex Cloud's aeon_child thread service as a standard OpenAI / Anthropic compatible API"

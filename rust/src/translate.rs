@@ -864,7 +864,12 @@ pub fn parse_responses(body: &Value, defaults: &Defaults) -> Parsed {
                                 text: format!(
                                     "[Function Call {}]: {}",
                                     util::get_str_map(o, "name"),
-                                    o.get("arguments").and_then(|v| v.as_str()).unwrap_or("{}")
+                                    truncate_head_tail(
+                                        &strip_data_image_uris(
+                                            o.get("arguments").and_then(|v| v.as_str()).unwrap_or("{}")
+                                        ),
+                                        60_000
+                                    )
                                 ),
                                 images: vec![],
                             });
@@ -876,7 +881,10 @@ pub fn parse_responses(body: &Value, defaults: &Defaults) -> Parsed {
                                 text: format!(
                                     "[Custom Tool Call {}]: {}",
                                     util::get_string_map(o, "name"),
-                                    util::get_string_map(o, "input")
+                                    truncate_head_tail(
+                                        &strip_data_image_uris(&util::get_string_map(o, "input")),
+                                        60_000
+                                    )
                                 ),
                                 images: vec![],
                             });

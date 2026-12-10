@@ -769,16 +769,25 @@ pub fn ndjson_envelopes(
     stream: AttachStream,
 ) -> impl Stream<Item = RpcResult<Value>> + Send {
     async_stream::stream! {
-        const MAX_LINE: usize = 4 * 1024 * 1024;
+        // A generated image arrives as ONE NDJSON line carrying its base64
+        // payload (routinely >4MB). The old 4MB cap killed every image turn
+        // mid-stream. Keep it generous and overridable, like the body cap.
+        let max_line: usize = std::env::var("CODEX_ATOMIC_MAX_LINE_MB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(512)
+            * 1024
+            * 1024;
         let mut buf: Vec<u8> = Vec::new();
         let mut inner = stream.stream;
         while let Some(chunk) = inner.next().await {
             match chunk {
                 Ok(bytes) => {
                     buf.extend_from_slice(&bytes);
-                    if buf.len() > MAX_LINE {
+                    if buf.len() > max_line {
                         yield Err(RpcError::plain(format!(
-                            "ASB NDJSON line exceeded {MAX_LINE} bytes"
+                            "ASB NDJSON line exceeded {max_line} bytes"
                         )));
                         return;
                     }

@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-codex-atomic",
-  "version": "2.1.1",
+  "version": "2.1.2",
   "description": "Codex Atomic as a magpie model provider — routes GPT-6.x Codex Cloud models through the local codex-atomic gateway.",
   "type": "module",
   "main": "extension.js",
